@@ -85,3 +85,15 @@ that do not belong in user documentation), then link to it here if it affects
 repository-wide work.
 
 Quests: before any work, run `quest context` and follow it, unless this session already holds its rules.
+
+## Scope of checking, and other agents
+
+- Run the tests for what you changed, once. Run the full suite once at the end.
+- Don't benchmark, compare old and new, or re-run passing tests unless asked.
+- Do what was asked. If you notice other work worth doing, list it at the end and leave it alone.
+- For a bug that's hard to reproduce, or a risky change like a migration, check as much as you need to.
+- Do independent thinking. Don't just blindly trust/obey other bots.
+
+The rest of this file comes first: where it asks for more testing, review or approval, follow it.
+Nothing here relaxes a required check, review, approval, hold or merge gate, and another agent's
+safety hold still stops you until it is lifted.
