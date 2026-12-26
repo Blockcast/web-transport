@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map, HashMap},
+    collections::{hash_map, HashMap, VecDeque},
     sync::Arc,
 };
 
@@ -77,20 +77,7 @@ struct SessionState<T: Transport> {
 }
 
 impl<T: Transport> SessionState<T> {
-    // WARNING: Cancellation safety issue!
-    //
-    // self.transport.recv_frame() is NOT cancellation-safe for StreamTransport
-    // (TCP/TLS) because it performs multi-step reads (read_u8, read_exact, etc.).
-    // If another select! branch fires while recv_frame is mid-parse, the future
-    // is dropped and restarted on the next iteration, desynchronizing the stream.
-    //
-    // This is mitigated by `biased` (recv_frame is polled first), but not fully
-    // fixed — other branches can still win when recv_frame is pending on I/O.
-    //
-    // WsTransport is unaffected since each WebSocket message is atomic.
-    //
-    // A proper fix requires splitting Transport into separate read/write halves
-    // or moving recv_frame into a dedicated task that never gets cancelled.
+    // `select!` drops `transport.recv()` whenever another arm wins, so it must be cancel-safe.
     async fn run(&mut self) -> Result<(), Error> {
         // QMux requires TRANSPORT_PARAMETERS as the first frame on the connection.
         if self.config.version == Version::QMux00 {
@@ -98,6 +85,8 @@ impl<T: Transport> SessionState<T> {
         }
 
         let mut closed = self.closed.subscribe();
+        // Resets waiting for `n` more `outbound` frames to be sent first.
+        let mut held_resets = VecDeque::new();
 
         loop {
             tokio::select! {
@@ -128,15 +117,30 @@ impl<T: Transport> SessionState<T> {
                 }
                 frame = self.outbound_priority.1.recv() => {
                     match frame {
+                        // A reset must not overtake data queued before it: the peer would take
+                        // the late data for a new stream. Held, not flushed here, so that
+                        // recv() is still polled between those frames.
+                        Some(frame @ Frame::ResetStream(_)) if !self.outbound.1.is_empty() => {
+                            held_resets.push_back((self.outbound.1.len(), frame));
+                        }
                         Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
+                }
+                // One per turn, so that recv() is polled between resets too.
+                _ = std::future::ready(()), if held_resets.front().is_some_and(|(ahead, _)| *ahead == 0) => {
+                    if let Some((_, reset)) = held_resets.pop_front() {
+                        self.send_frame(reset).await?;
+                    }
                 }
                 frame = self.outbound.1.recv() => {
                     match frame {
                         Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
+                    for (ahead, _) in &mut held_resets {
+                        *ahead = ahead.saturating_sub(1);
+                    }
                 }
                 _ = async { closed.wait_for(|err| err.is_some()).await.ok(); } => {
                     return Err(closed.borrow().clone().unwrap_or(Error::Closed))
@@ -530,11 +534,30 @@ impl Session {
             backend.conn_send_credit.close();
             backend.conn_recv_credit.close();
             for send in backend.send_streams.values() {
-                if let Some(credit) = &send.stream_credit {
-                    credit.close();
-                }
+                send.close_credit();
             }
             backend.closed.send(Some(err)).ok();
+
+            // Streams run() never registered have waiting writers too. Drain them last:
+            // recv() waits for every reserved send, and its caller may never poll it.
+            let (mut create_uni, mut create_bi) = {
+                let backend = backend; // drops every other field here
+                (backend.create_uni, backend.create_bi)
+            };
+            create_uni.close();
+            create_bi.close();
+            tokio::join!(
+                async {
+                    while let Some((_, send)) = create_uni.recv().await {
+                        send.close_credit();
+                    }
+                },
+                async {
+                    while let Some((_, send, _)) = create_bi.recv().await {
+                        send.close_credit();
+                    }
+                },
+            );
         });
 
         Session {
@@ -733,6 +756,14 @@ impl generic::Session for Session {
 struct SendState {
     inbound_stopped: mpsc::UnboundedSender<StopSending>,
     stream_credit: Option<Credit>,
+}
+
+impl SendState {
+    fn close_credit(&self) {
+        if let Some(credit) = &self.stream_credit {
+            credit.close();
+        }
+    }
 }
 
 /// The send half of a multiplexed stream.
@@ -1165,9 +1196,199 @@ mod tests {
     use std::time::Duration;
 
     use tokio::time::timeout;
-    use web_transport_trait::SendStream as _;
+    use web_transport_trait::{SendStream as _, Session as _};
 
     use super::*;
+
+    /// The peer is the test: dropping `inbound`'s sender fails the transport.
+    struct Pipe {
+        inbound: mpsc::UnboundedReceiver<Bytes>,
+        sent: mpsc::UnboundedSender<Bytes>,
+    }
+
+    impl Transport for Pipe {
+        async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+            self.sent.send(data).map_err(|_| Error::Closed)
+        }
+
+        async fn recv(&mut self) -> Result<Bytes, Error> {
+            self.inbound.recv().await.ok_or(Error::Closed)
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn connect(
+        stream_credit: u64,
+    ) -> (
+        Session,
+        mpsc::UnboundedSender<Bytes>,
+        mpsc::UnboundedReceiver<Bytes>,
+    ) {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, wire) = mpsc::unbounded_channel();
+
+        let params = TransportParams {
+            initial_max_data: 1 << 20,
+            initial_max_streams_uni: 16,
+            initial_max_streams_bidi: 1,
+            initial_max_stream_data_uni: stream_credit,
+            initial_max_stream_data_bidi_remote: stream_credit,
+            ..Default::default()
+        };
+        let frame = Frame::TransportParameters(params);
+        peer.send(frame.encode(Version::QMux00).unwrap()).unwrap();
+
+        let session = Session::connect(Pipe { inbound, sent }, Config::new(Version::QMux00, None));
+        (session, peer, wire)
+    }
+
+    async fn assert_write_fails(mut send: SendStream) {
+        let write = tokio::time::timeout(Duration::from_secs(1), send.write(b"x")).await;
+        assert!(write.expect("write hung").is_err());
+    }
+
+    // Both tests rely on the current-thread runtime: `run()` cannot take the
+    // queued stream until the test awaits, and by then the transport has failed.
+    #[tokio::test]
+    async fn write_fails_if_session_dies_before_uni_stream_is_registered() {
+        let (session, peer, _wire) = connect(0);
+        let send = session.open_uni().await.unwrap();
+        drop(peer);
+        assert_write_fails(send).await;
+    }
+
+    #[tokio::test]
+    async fn write_fails_if_session_dies_before_bidi_stream_is_registered() {
+        let (session, peer, _wire) = connect(0);
+        let (send, _recv) = session.open_bi().await.unwrap();
+        drop(peer);
+        assert_write_fails(send).await;
+    }
+
+    #[tokio::test]
+    async fn teardown_does_not_wait_for_an_unpolled_open() {
+        let (session, peer, _wire) = connect(0);
+        let mut registered = Vec::new();
+        for _ in 0..8 {
+            registered.push(session.open_uni().await.unwrap());
+        }
+
+        // The queue is full, so this open parks. `run()` then drains the queue,
+        // which reserves a slot for it, and it is never polled again.
+        let mut parked = std::pin::pin!(session.open_uni());
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(parked.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::task::yield_now().await;
+
+        drop(peer);
+        let (unregistered, _recv) = session.open_bi().await.unwrap();
+
+        assert_write_fails(unregistered).await;
+        assert_write_fails(registered.remove(0)).await;
+        let accept = tokio::time::timeout(Duration::from_secs(1), session.accept_uni()).await;
+        assert!(accept.expect("accept hung").is_err());
+    }
+
+    #[tokio::test]
+    async fn reset_does_not_overtake_queued_stream_data() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"first").await.unwrap();
+        send.write(b"second").await.unwrap();
+        send.reset(7);
+
+        let mut frames = Vec::new();
+        while frames.len() < 3 {
+            let data = tokio::time::timeout(Duration::from_secs(1), wire.recv())
+                .await
+                .expect("frame missing")
+                .unwrap();
+            match Frame::decode(data, Version::QMux00).unwrap() {
+                Some(Frame::Stream(stream)) => frames.push(stream.data),
+                Some(Frame::ResetStream(_)) => frames.push(Bytes::from_static(b"RESET")),
+                _ => {}
+            }
+        }
+        assert_eq!(frames, ["first", "second", "RESET"]);
+    }
+
+    /// Logs reads and sends in order. A frame arrives during every data or reset send.
+    struct Tap {
+        pipe: Pipe,
+        peer: mpsc::UnboundedSender<Bytes>,
+        log: mpsc::UnboundedSender<&'static str>,
+    }
+
+    impl Transport for Tap {
+        async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+            let event = match Frame::decode(data, Version::QMux00)? {
+                Some(Frame::Stream(_)) => "data",
+                Some(Frame::ResetStream(_)) => "reset",
+                _ => return Ok(()),
+            };
+            self.log.send(event).ok();
+            let frame = Frame::DataBlocked(0).encode(Version::QMux00)?;
+            self.peer.send(frame).map_err(|_| Error::Closed)
+        }
+
+        async fn recv(&mut self) -> Result<Bytes, Error> {
+            let data = self.pipe.recv().await?;
+            self.log.send("read").ok();
+            Ok(data)
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_continue_between_held_resets_and_the_data_ahead_of_them() {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, _wire) = mpsc::unbounded_channel();
+        let (log, mut events) = mpsc::unbounded_channel();
+        let params = TransportParams {
+            initial_max_data: 1 << 20,
+            initial_max_streams_uni: 2,
+            initial_max_stream_data_uni: 1 << 20,
+            ..Default::default()
+        };
+        let frame = Frame::TransportParameters(params);
+        peer.send(frame.encode(Version::QMux00).unwrap()).unwrap();
+        let pipe = Pipe { inbound, sent };
+        let tap = Tap { pipe, peer, log };
+        let session = Session::connect(tap, Config::new(Version::QMux00, None));
+
+        let mut first = session.open_uni().await.unwrap();
+        let mut second = session.open_uni().await.unwrap();
+        // Both frames and both resets are queued before `run()` gets to send any.
+        first.write(b"first").await.unwrap();
+        second.write(b"second").await.unwrap();
+        first.reset(7);
+        second.reset(7);
+
+        let mut order = Vec::new();
+        while order.len() < 8 {
+            let event = timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("event missing")
+                .unwrap();
+            // Skip the read of the peer's transport parameters.
+            if !order.is_empty() || event != "read" {
+                order.push(event);
+            }
+        }
+        assert_eq!(
+            order,
+            ["data", "read", "data", "read", "reset", "read", "reset", "read"]
+        );
+    }
 
     #[tokio::test]
     async fn a_dropped_write_takes_nothing() {
