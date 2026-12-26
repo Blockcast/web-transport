@@ -832,6 +832,53 @@ impl SendStream {
             return Ok(conn_claimed);
         }
     }
+
+    /// Like [Self::claim_credit], but returns 0 instead of waiting.
+    fn try_claim_credit(&self, desired: u64) -> u64 {
+        let (Some(stream), Some(conn)) = (&self.stream_credit, &self.conn_credit) else {
+            return desired;
+        };
+        let stream_claimed = stream.try_claim(desired);
+        let claimed = conn.try_claim(stream_claimed);
+        stream.release(stream_claimed - claimed);
+        claimed
+    }
+
+    /// Queue at most one STREAM frame from the non-empty `buf` and return its size.
+    ///
+    /// Cancel safe: a caller may drop a write to do other work with the stream, so bytes and credit
+    /// are taken only once the frame has a queue slot, with no await after that.
+    async fn send_frame<B: Buf>(&mut self, buf: &mut B) -> Result<usize, Error> {
+        let desired = buf.chunk().len().min(MAX_FRAME_PAYLOAD) as u64;
+        // A clone, so the slot's borrow leaves `self` free.
+        let outbound = self.outbound.clone();
+
+        loop {
+            let permit = tokio::select! {
+                result = outbound.reserve() => result.map_err(|_| Error::Closed)?,
+                Some(stop) = self.inbound_stopped.recv() => {
+                    return Err(self.recv_stop(stop.code));
+                }
+            };
+
+            let claimed = self.try_claim_credit(desired);
+            if claimed > 0 {
+                let frame = Stream {
+                    id: self.id,
+                    data: buf.copy_to_bytes(claimed as usize),
+                    fin: false,
+                };
+                permit.send(frame.into());
+                self.offset += claimed;
+                return Ok(claimed as usize);
+            }
+
+            // Wait for credit without the slot, so a starved stream holds up no other.
+            drop(permit);
+            let claimed = self.claim_credit(1).await?;
+            self.release_credit(claimed);
+        }
+    }
 }
 
 impl Drop for SendStream {
@@ -846,10 +893,20 @@ impl generic::SendStream for SendStream {
     type Error = Error;
 
     async fn write(&mut self, mut buf: &[u8]) -> Result<usize, Self::Error> {
-        let size = buf.len();
-        let b = &mut buf;
-        self.write_buf(b).await?;
-        Ok(size - b.len())
+        if let Some(error) = &self.closed {
+            return Err(error.clone());
+        }
+
+        if self.fin {
+            return Err(Error::StreamClosed);
+        }
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        // One frame only: a dropped call must not leave part of `buf` queued.
+        self.send_frame(&mut buf).await
     }
 
     async fn write_buf<B: Buf + Send>(&mut self, buf: &mut B) -> Result<usize, Self::Error> {
@@ -864,34 +921,7 @@ impl generic::SendStream for SendStream {
         let mut total = 0;
 
         while buf.has_remaining() {
-            let chunk_len = buf.chunk().len().min(MAX_FRAME_PAYLOAD) as u64;
-
-            // Claim flow control credit
-            let allowed = self.claim_credit(chunk_len).await?;
-            let to_send = allowed as usize;
-
-            let frame = Stream {
-                id: self.id,
-                data: buf.copy_to_bytes(to_send),
-                fin: false,
-            };
-
-            tokio::select! {
-                result = self.outbound.send(frame.into()) => {
-                    if result.is_err() {
-                        // Release credit since data was never sent
-                        self.release_credit(to_send as u64);
-                        return Err(Error::Closed);
-                    }
-                    self.offset += to_send as u64;
-                    total += to_send;
-                }
-                Some(stop) = self.inbound_stopped.recv() => {
-                    // Release credit since data was never sent
-                    self.release_credit(to_send as u64);
-                    return Err(self.recv_stop(stop.code));
-                }
-            }
+            total += self.send_frame(buf).await?;
         }
 
         Ok(total)
@@ -1127,5 +1157,59 @@ impl generic::RecvStream for RecvStream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+    use web_transport_trait::SendStream as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_write_takes_nothing() {
+        let (outbound, mut queued) = mpsc::channel(1);
+        let (outbound_priority, _resets) = mpsc::unbounded_channel();
+        let (_stop, inbound_stopped) = mpsc::unbounded_channel();
+        let stream_credit = Credit::new(0);
+        let conn_credit = Credit::new(2 * MAX_FRAME_PAYLOAD as u64);
+        let mut stream = SendStream {
+            id: StreamId::new(0, StreamDir::Uni, false),
+            outbound,
+            outbound_priority,
+            inbound_stopped,
+            offset: 0,
+            closed: None,
+            fin: false,
+            stream_credit: Some(stream_credit.clone()),
+            conn_credit: Some(conn_credit.clone()),
+        };
+        let data = vec![7u8; MAX_FRAME_PAYLOAD + 1];
+        let wait = Duration::from_millis(1);
+
+        // Out of credit: the queue slot stays free for other streams.
+        assert!(timeout(wait, stream.write(&data)).await.is_err());
+        assert_eq!(stream.outbound.capacity(), 1);
+
+        // One frame per `write`.
+        stream_credit.increase_max(u64::MAX >> 2).unwrap();
+        let written = timeout(wait, stream.write(&data))
+            .await
+            .expect("one frame fits");
+        assert_eq!(written.unwrap(), MAX_FRAME_PAYLOAD);
+
+        // The queue is full: a dropped write leaves the buffer and the credit alone.
+        let mut buf = &data[..];
+        assert!(timeout(wait, stream.write_buf(&mut buf)).await.is_err());
+        assert_eq!(buf.len(), data.len());
+        assert_eq!(stream.offset, MAX_FRAME_PAYLOAD as u64);
+        assert_eq!(conn_credit.try_claim(u64::MAX), MAX_FRAME_PAYLOAD as u64);
+        conn_credit.release(MAX_FRAME_PAYLOAD as u64);
+
+        queued.recv().await.unwrap();
+        assert_eq!(stream.write(b"x").await.unwrap(), 1);
     }
 }
