@@ -22,7 +22,8 @@ futures = "0.3"
 qmux = { path = "../qmux", version = "0.0.5", default-features = false, features = ["ws"] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 tokio-tungstenite = "0.28"
-web-transport-trait = { workspace = true }
+# The same copy qmux names, or its types would not implement this trait.
+web-transport-trait = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
