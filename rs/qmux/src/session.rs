@@ -539,22 +539,31 @@ impl Session {
             backend.open_uni_credit.close();
             backend.conn_send_credit.close();
             backend.conn_recv_credit.close();
-            // Streams that run() had not registered yet have waiting writers too.
-            // recv() after close() also waits for sends already in flight.
-            backend.create_uni.close();
-            while let Some((id, send)) = backend.create_uni.recv().await {
-                backend.send_streams.insert(id, send);
-            }
-            backend.create_bi.close();
-            while let Some((id, send, _)) = backend.create_bi.recv().await {
-                backend.send_streams.insert(id, send);
-            }
             for send in backend.send_streams.values() {
-                if let Some(credit) = &send.stream_credit {
-                    credit.close();
-                }
+                send.close_credit();
             }
             backend.closed.send(Some(err)).ok();
+
+            // Streams run() never registered have waiting writers too. Drain them last:
+            // recv() waits for every reserved send, and its caller may never poll it.
+            let (mut create_uni, mut create_bi) = {
+                let backend = backend; // drops every other field here
+                (backend.create_uni, backend.create_bi)
+            };
+            create_uni.close();
+            create_bi.close();
+            tokio::join!(
+                async {
+                    while let Some((_, send)) = create_uni.recv().await {
+                        send.close_credit();
+                    }
+                },
+                async {
+                    while let Some((_, send, _)) = create_bi.recv().await {
+                        send.close_credit();
+                    }
+                },
+            );
         });
 
         Session {
@@ -753,6 +762,14 @@ impl generic::Session for Session {
 struct SendState {
     inbound_stopped: mpsc::UnboundedSender<StopSending>,
     stream_credit: Option<Credit>,
+}
+
+impl SendState {
+    fn close_credit(&self) {
+        if let Some(credit) = &self.stream_credit {
+            credit.close();
+        }
+    }
 }
 
 /// The send half of a multiplexed stream.
@@ -1189,7 +1206,7 @@ mod tests {
 
         let params = TransportParams {
             initial_max_data: 1 << 20,
-            initial_max_streams_uni: 1,
+            initial_max_streams_uni: 16,
             initial_max_streams_bidi: 1,
             initial_max_stream_data_uni: stream_credit,
             initial_max_stream_data_bidi_remote: stream_credit,
@@ -1223,6 +1240,33 @@ mod tests {
         let (send, _recv) = session.open_bi().await.unwrap();
         drop(peer);
         assert_write_fails(send).await;
+    }
+
+    #[tokio::test]
+    async fn teardown_does_not_wait_for_an_unpolled_open() {
+        let (session, peer, _wire) = connect(0);
+        let mut registered = Vec::new();
+        for _ in 0..8 {
+            registered.push(session.open_uni().await.unwrap());
+        }
+
+        // The queue is full, so this open parks. `run()` then drains the queue,
+        // which reserves a slot for it, and it is never polled again.
+        let mut parked = std::pin::pin!(session.open_uni());
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(parked.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::task::yield_now().await;
+
+        drop(peer);
+        let (unregistered, _recv) = session.open_bi().await.unwrap();
+
+        assert_write_fails(unregistered).await;
+        assert_write_fails(registered.remove(0)).await;
+        let accept = tokio::time::timeout(Duration::from_secs(1), session.accept_uni()).await;
+        assert!(accept.expect("accept hung").is_err());
     }
 
     #[tokio::test]
