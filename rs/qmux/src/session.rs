@@ -140,18 +140,19 @@ impl<T: Transport> SessionState<T> {
                         None => return Err(Error::Closed),
                     };
                 }
+                // One per turn, so that recv() is polled between resets too.
+                _ = std::future::ready(()), if held_resets.front().is_some_and(|(ahead, _)| *ahead == 0) => {
+                    if let Some((_, reset)) = held_resets.pop_front() {
+                        self.send_frame(reset).await?;
+                    }
+                }
                 frame = self.outbound.1.recv() => {
                     match frame {
                         Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
                     for (ahead, _) in &mut held_resets {
-                        *ahead -= 1;
-                    }
-                    while held_resets.front().is_some_and(|(ahead, _)| *ahead == 0) {
-                        if let Some((_, reset)) = held_resets.pop_front() {
-                            self.send_frame(reset).await?;
-                        }
+                        *ahead = ahead.saturating_sub(1);
                     }
                 }
                 _ = async { closed.wait_for(|err| err.is_some()).await.ok(); } => {
@@ -1328,6 +1329,78 @@ mod tests {
             }
         }
         assert_eq!(frames, ["first", "second", "RESET"]);
+    }
+
+    /// Logs reads and sends in order. A frame arrives during every data or reset send.
+    struct Tap {
+        pipe: Pipe,
+        peer: mpsc::UnboundedSender<Bytes>,
+        log: mpsc::UnboundedSender<&'static str>,
+    }
+
+    impl Transport for Tap {
+        async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+            let event = match Frame::decode(data, Version::QMux00)? {
+                Some(Frame::Stream(_)) => "data",
+                Some(Frame::ResetStream(_)) => "reset",
+                _ => return Ok(()),
+            };
+            self.log.send(event).ok();
+            let frame = Frame::DataBlocked(0).encode(Version::QMux00)?;
+            self.peer.send(frame).map_err(|_| Error::Closed)
+        }
+
+        async fn recv(&mut self) -> Result<Bytes, Error> {
+            let data = self.pipe.recv().await?;
+            self.log.send("read").ok();
+            Ok(data)
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_continue_between_held_resets_and_the_data_ahead_of_them() {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, _wire) = mpsc::unbounded_channel();
+        let (log, mut events) = mpsc::unbounded_channel();
+        let params = TransportParams {
+            initial_max_data: 1 << 20,
+            initial_max_streams_uni: 2,
+            initial_max_stream_data_uni: 1 << 20,
+            ..Default::default()
+        };
+        let frame = Frame::TransportParameters(params);
+        peer.send(frame.encode(Version::QMux00).unwrap()).unwrap();
+        let pipe = Pipe { inbound, sent };
+        let tap = Tap { pipe, peer, log };
+        let session = Session::connect(tap, Config::new(Version::QMux00, None));
+
+        let mut first = session.open_uni().await.unwrap();
+        let mut second = session.open_uni().await.unwrap();
+        // Both frames and both resets are queued before `run()` gets to send any.
+        first.write(b"first").await.unwrap();
+        second.write(b"second").await.unwrap();
+        first.reset(7);
+        second.reset(7);
+
+        let mut order = Vec::new();
+        while order.len() < 8 {
+            let event = timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("event missing")
+                .unwrap();
+            // Skip the read of the peer's transport parameters.
+            if !order.is_empty() || event != "read" {
+                order.push(event);
+            }
+        }
+        assert_eq!(
+            order,
+            ["data", "read", "data", "read", "reset", "read", "reset", "read"]
+        );
     }
 
     #[tokio::test]
