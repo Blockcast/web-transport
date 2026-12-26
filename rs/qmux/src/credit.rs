@@ -74,36 +74,36 @@ impl Credit {
         }
     }
 
-    /// Claim exactly 1 unit and return the index (value of `used` before incrementing).
-    pub async fn claim_index(&self) -> Result<u64, Error> {
-        loop {
-            if self.inner.borrow().closed {
-                return Err(Error::Closed);
+    /// Claim exactly 1 unit without waiting and return its index (`used` before the claim).
+    ///
+    /// Indices are never released: a later one implies every earlier one to the peer.
+    pub fn try_claim_index(&self) -> Result<Option<u64>, Error> {
+        let mut index = Ok(None);
+        self.inner.send_if_modified(|state| {
+            if state.closed {
+                index = Err(Error::Closed);
+            } else if state.used < state.max {
+                index = Ok(Some(state.used));
+                state.used += 1;
+                return true;
             }
-
-            let mut index = 0;
-            let claimed = self.inner.send_if_modified(|state| {
-                if state.used < state.max {
-                    index = state.used;
-                    state.used += 1;
-                    true
-                } else {
-                    false
-                }
-            });
-            if claimed {
-                return Ok(index);
-            }
-
-            let mut rx = self.inner.subscribe();
-            rx.wait_for(|state| state.used < state.max || state.closed)
-                .await
-                .map_err(|_| Error::Closed)?;
-        }
+            false
+        });
+        index
     }
 
-    /// Close the credit, causing all pending and future `claim()`/`claim_index()` calls
-    /// to return `Err(Error::Closed)`.
+    /// Wait until a unit is available or the credit is closed, claiming nothing.
+    pub async fn available(&self) -> Result<(), Error> {
+        self.inner
+            .subscribe()
+            .wait_for(|state| state.used < state.max || state.closed)
+            .await
+            .map_err(|_| Error::Closed)?;
+        Ok(())
+    }
+
+    /// Close the credit, causing all pending and future `claim()`/`try_claim_index()`
+    /// calls to return `Err(Error::Closed)`.
     pub fn close(&self) {
         self.inner.send_if_modified(|state| {
             if state.closed {

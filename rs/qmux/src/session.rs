@@ -32,7 +32,7 @@ pub struct Session {
 
     closed: watch::Sender<Option<Error>>,
 
-    // Flow control: stream count credits (claim_index returns stream sequence number)
+    // Flow control: stream count credits (try_claim_index returns stream sequence number)
     open_bi_credit: Credit,
     open_uni_credit: Credit,
 
@@ -524,7 +524,7 @@ impl Session {
         };
         tokio::spawn(async move {
             let err = backend.run().await.err().unwrap_or(Error::Closed);
-            // Close all credits so blocked claim()/claim_index() calls unblock
+            // Close all credits so blocked claim()/available() calls unblock
             backend.open_bi_credit.close();
             backend.open_uni_credit.close();
             backend.conn_send_credit.close();
@@ -555,6 +555,25 @@ impl Session {
     }
 }
 
+/// Take a create-queue slot, then the next stream index.
+///
+/// Cancel safe: callers may drop an open, and a claimed index that is never queued is a gap the peer
+/// counts against MAX_STREAMS.
+async fn reserve_stream<'a, T>(
+    credit: &Credit,
+    queue: &'a mpsc::Sender<T>,
+) -> Result<(u64, mpsc::Permit<'a, T>), Error> {
+    loop {
+        let permit = queue.reserve().await.map_err(|_| Error::Closed)?;
+        if let Some(index) = credit.try_claim_index()? {
+            return Ok((index, permit));
+        }
+        // Wait for credit without the slot, so a starved open holds up no other.
+        drop(permit);
+        credit.available().await?;
+    }
+}
+
 impl generic::Session for Session {
     type SendStream = SendStream;
     type RecvStream = RecvStream;
@@ -579,8 +598,8 @@ impl generic::Session for Session {
     }
 
     async fn open_uni(&self) -> Result<Self::SendStream, Self::Error> {
-        // Wait for stream count credit (blocks until peer's MAX_STREAMS allows it)
-        let index = self.open_uni_credit.claim_index().await?;
+        // Waits for the peer's MAX_STREAMS. No await from here until the stream is queued.
+        let (index, permit) = reserve_stream(&self.open_uni_credit, &self.create_uni).await?;
         let id = StreamId::new(index, StreamDir::Uni, self.is_server);
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -612,17 +631,14 @@ impl generic::Session for Session {
             },
         };
 
-        self.create_uni
-            .send((id, send_backend))
-            .await
-            .map_err(|_| Error::Closed)?;
+        permit.send((id, send_backend));
 
         Ok(send_frontend)
     }
 
     async fn open_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Self::Error> {
-        // Wait for stream count credit (blocks until peer's MAX_STREAMS allows it)
-        let index = self.open_bi_credit.claim_index().await?;
+        // Waits for the peer's MAX_STREAMS. No await from here until the stream is queued.
+        let (index, permit) = reserve_stream(&self.open_bi_credit, &self.create_bi).await?;
         let id = StreamId::new(index, StreamDir::Bi, self.is_server);
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -681,10 +697,7 @@ impl generic::Session for Session {
             recv_streams_credit: None, // We initiated this stream, no stream count tracking
         };
 
-        self.create_bi
-            .send((id, send_backend, recv_backend))
-            .await
-            .map_err(|_| Error::Closed)?;
+        permit.send((id, send_backend, recv_backend));
 
         Ok((send_frontend, recv_frontend))
     }
@@ -1165,7 +1178,7 @@ mod tests {
     use std::time::Duration;
 
     use tokio::time::timeout;
-    use web_transport_trait::SendStream as _;
+    use web_transport_trait::{SendStream as _, Session as _};
 
     use super::*;
 
@@ -1211,5 +1224,52 @@ mod tests {
 
         queued.recv().await.unwrap();
         assert_eq!(stream.write(b"x").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_open_takes_nothing() {
+        struct Stalled;
+        impl Transport for Stalled {
+            async fn send(&mut self, _data: Bytes) -> Result<(), Error> {
+                std::future::pending().await
+            }
+            async fn recv(&mut self) -> Result<Bytes, Error> {
+                std::future::pending().await
+            }
+            async fn close(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        // Its task stalls sending the transport parameters, so nothing drains the create queues.
+        let session = Session::connect(Stalled, Config::new(Version::QMux00, None));
+        let wait = Duration::from_millis(1);
+
+        // No credit yet: the waiting open holds no queue slot.
+        let mut starved = std::pin::pin!(session.open_uni());
+        assert!(timeout(wait, &mut starved).await.is_err());
+        assert_eq!(session.create_uni.capacity(), 8);
+
+        session.open_uni_credit.increase_max(100).unwrap();
+        session.open_bi_credit.increase_max(100).unwrap();
+
+        // Credit wakes the waiting open, which takes one of the 8 uni slots.
+        let woken = timeout(wait, &mut starved).await.unwrap().unwrap();
+        assert_eq!(woken.id.index(), 0);
+
+        let mut streams = Vec::new();
+        for _ in 0..7 {
+            streams.push(timeout(wait, session.open_uni()).await.unwrap().unwrap());
+        }
+        let mut bi_streams = Vec::new();
+        for _ in 0..8 {
+            bi_streams.push(timeout(wait, session.open_bi()).await.unwrap().unwrap());
+        }
+
+        assert!(timeout(wait, session.open_uni()).await.is_err());
+        assert!(timeout(wait, session.open_bi()).await.is_err());
+        // Both hand back the next index: the dropped opens left no gap and took no credit.
+        assert_eq!(session.open_uni_credit.try_claim_index().unwrap(), Some(8));
+        assert_eq!(session.open_bi_credit.try_claim_index().unwrap(), Some(8));
     }
 }
