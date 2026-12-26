@@ -93,6 +93,8 @@ export default class Session implements WebTransport {
 
 	#sendStreams = new Map<bigint, WritableStreamDefaultController>();
 	#recvStreams = new Map<bigint, ReadableStreamDefaultController<Uint8Array>>();
+	// We sent STOP_SENDING: discard what still arrives, until the peer's FIN or RESET_STREAM.
+	#stoppedStreams = new Set<bigint>();
 
 	#nextUniStreamId = 0n;
 	#nextBiStreamId = 0n;
@@ -488,6 +490,21 @@ export default class Session implements WebTransport {
 			throw new Error("Invalid stream ID direction");
 		}
 
+		// Without this, data in flight would look like a new stream.
+		if (this.#stoppedStreams.has(streamId)) {
+			if (!this.#accountRecv(streamId, frame.data.byteLength)) {
+				this.close({ closeCode: 1002, reason: "flow control error" });
+				return;
+			}
+			// Nobody will read it, so give the connection window back.
+			if (this.#version === "qmux-00") {
+				this.#recvDataConsumed += BigInt(frame.data.byteLength);
+				this.#maybeSendMaxData();
+			}
+			if (frame.fin) this.#stoppedStreams.delete(streamId);
+			return;
+		}
+
 		let stream = this.#recvStreams.get(streamId);
 		if (!stream) {
 			// We created the stream, we can skip it.
@@ -545,7 +562,7 @@ export default class Session implements WebTransport {
 						code: VarInt.from(0),
 					});
 
-					this.#recvStreams.delete(streamId);
+					if (this.#recvStreams.delete(streamId)) this.#stoppedStreams.add(streamId);
 					this.#replenishStreamCredit(frame.id.dir);
 					this.#maybeDeleteStreamFlow(streamId);
 				},
@@ -621,6 +638,7 @@ export default class Session implements WebTransport {
 
 	#handleResetStream(frame: Frame.ResetStream) {
 		const streamId = frame.id.value.value;
+		if (this.#stoppedStreams.delete(streamId)) return;
 		const stream = this.#recvStreams.get(streamId);
 		if (!stream) return;
 
@@ -791,7 +809,7 @@ export default class Session implements WebTransport {
 					code: VarInt.from(0),
 				});
 
-				this.#recvStreams.delete(streamIdVal);
+				if (this.#recvStreams.delete(streamIdVal)) this.#stoppedStreams.add(streamIdVal);
 				this.#maybeDeleteStreamFlow(streamIdVal);
 			},
 		});
