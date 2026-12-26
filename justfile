@@ -47,6 +47,7 @@ check:
 	# Check JavaScript/TypeScript with biome
 	bun install
 	bun run check
+	bun test js/qmux/test
 
 # Run any CI tests
 test:

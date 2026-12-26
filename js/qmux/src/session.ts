@@ -341,7 +341,7 @@ export default class Session implements WebTransport {
 
 	async #claimSendCredit(streamId: bigint, desired: bigint): Promise<bigint> {
 		const flow = this.#streamFlow.get(streamId);
-		if (!flow) return desired;
+		if (!flow) throw new Error("Stream closed");
 
 		while (true) {
 			// 1. Try stream credit
@@ -478,6 +478,16 @@ export default class Session implements WebTransport {
 		}
 	}
 
+	/** Account for data nobody will read, and give the connection window back. */
+	#discardRecv(streamId: bigint, bytes: number) {
+		if (!this.#accountRecv(streamId, bytes)) {
+			this.close({ closeCode: 1002, reason: "flow control error" });
+		} else if (this.#version === "qmux-00") {
+			this.#recvDataConsumed += BigInt(bytes);
+			this.#maybeSendMaxData();
+		}
+	}
+
 	async #handleStreamFrame(frame: Frame.Data) {
 		if (frame.data.byteLength > MAX_FRAME_PAYLOAD) {
 			this.close({ closeCode: 1002, reason: "frame too large" });
@@ -492,16 +502,11 @@ export default class Session implements WebTransport {
 
 		// Without this, data in flight would look like a new stream.
 		if (this.#stoppedStreams.has(streamId)) {
-			if (!this.#accountRecv(streamId, frame.data.byteLength)) {
-				this.close({ closeCode: 1002, reason: "flow control error" });
-				return;
+			this.#discardRecv(streamId, frame.data.byteLength);
+			if (frame.fin) {
+				this.#stoppedStreams.delete(streamId);
+				this.#replenishStreamCredit(frame.id.dir);
 			}
-			// Nobody will read it, so give the connection window back.
-			if (this.#version === "qmux-00") {
-				this.#recvDataConsumed += BigInt(frame.data.byteLength);
-				this.#maybeSendMaxData();
-			}
-			if (frame.fin) this.#stoppedStreams.delete(streamId);
 			return;
 		}
 
@@ -509,6 +514,7 @@ export default class Session implements WebTransport {
 		if (!stream) {
 			// We created the stream, we can skip it.
 			if (frame.id.serverInitiated === this.#isServer) {
+				this.#discardRecv(streamId, frame.data.byteLength);
 				return;
 			}
 			if (!frame.id.canRecv(this.#isServer)) {
@@ -562,8 +568,8 @@ export default class Session implements WebTransport {
 						code: VarInt.from(0),
 					});
 
+					// The peer gets the stream slot back at its FIN or RESET_STREAM.
 					if (this.#recvStreams.delete(streamId)) this.#stoppedStreams.add(streamId);
-					this.#replenishStreamCredit(frame.id.dir);
 					this.#maybeDeleteStreamFlow(streamId);
 				},
 			});
@@ -638,7 +644,10 @@ export default class Session implements WebTransport {
 
 	#handleResetStream(frame: Frame.ResetStream) {
 		const streamId = frame.id.value.value;
-		if (this.#stoppedStreams.delete(streamId)) return;
+		if (this.#stoppedStreams.delete(streamId)) {
+			this.#replenishStreamCredit(frame.id.dir);
+			return;
+		}
 		const stream = this.#recvStreams.get(streamId);
 		if (!stream) return;
 
@@ -732,6 +741,11 @@ export default class Session implements WebTransport {
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
 
+		// Reset while we waited: nothing may follow a RESET_STREAM.
+		if (frame.type === "stream" && !this.#sendStreams.has(frame.id.value.value)) {
+			throw new Error("Stream closed");
+		}
+
 		const chunk = Frame.encode(frame, this.#version);
 		this.#ws.send(chunk);
 	}
@@ -809,7 +823,7 @@ export default class Session implements WebTransport {
 					code: VarInt.from(0),
 				});
 
-				if (this.#recvStreams.delete(streamIdVal)) this.#stoppedStreams.add(streamIdVal);
+				this.#recvStreams.delete(streamIdVal);
 				this.#maybeDeleteStreamFlow(streamIdVal);
 			},
 		});
