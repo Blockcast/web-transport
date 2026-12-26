@@ -1253,11 +1253,17 @@ mod tests {
         session.open_uni_credit.increase_max(100).unwrap();
         session.open_bi_credit.increase_max(100).unwrap();
 
+        // Credit wakes the waiting open, which takes one of the 8 uni slots.
+        let woken = timeout(wait, &mut starved).await.unwrap().unwrap();
+        assert_eq!(woken.id.index(), 0);
+
         let mut streams = Vec::new();
+        for _ in 0..7 {
+            streams.push(timeout(wait, session.open_uni()).await.unwrap().unwrap());
+        }
+        let mut bi_streams = Vec::new();
         for _ in 0..8 {
-            let uni = timeout(wait, session.open_uni()).await.unwrap().unwrap();
-            let bi = timeout(wait, session.open_bi()).await.unwrap().unwrap();
-            streams.push((uni, bi));
+            bi_streams.push(timeout(wait, session.open_bi()).await.unwrap().unwrap());
         }
 
         assert!(timeout(wait, session.open_uni()).await.is_err());
