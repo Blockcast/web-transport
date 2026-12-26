@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map, HashMap},
+    collections::{hash_map, HashMap, VecDeque},
     sync::Arc,
 };
 
@@ -98,6 +98,8 @@ impl<T: Transport> SessionState<T> {
         }
 
         let mut closed = self.closed.subscribe();
+        // Resets waiting for `n` more `outbound` frames to be sent first.
+        let mut held_resets = VecDeque::new();
 
         loop {
             tokio::select! {
@@ -128,17 +130,13 @@ impl<T: Transport> SessionState<T> {
                 }
                 frame = self.outbound_priority.1.recv() => {
                     match frame {
-                        Some(frame) => {
-                            // A reset must not overtake data queued before it: the peer
-                            // would take the late data for a new stream.
-                            if matches!(frame, Frame::ResetStream(_)) {
-                                for _ in 0..self.outbound.1.len() {
-                                    let Ok(queued) = self.outbound.1.try_recv() else { break };
-                                    self.send_frame(queued).await?;
-                                }
-                            }
-                            self.send_frame(frame).await?
+                        // A reset must not overtake data queued before it: the peer would take
+                        // the late data for a new stream. Held, not flushed here, so that
+                        // recv() is still polled between those frames.
+                        Some(frame @ Frame::ResetStream(_)) if !self.outbound.1.is_empty() => {
+                            held_resets.push_back((self.outbound.1.len(), frame));
                         }
+                        Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
                 }
@@ -147,6 +145,14 @@ impl<T: Transport> SessionState<T> {
                         Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
+                    for (ahead, _) in &mut held_resets {
+                        *ahead -= 1;
+                    }
+                    while held_resets.front().is_some_and(|(ahead, _)| *ahead == 0) {
+                        if let Some((_, reset)) = held_resets.pop_front() {
+                            self.send_frame(reset).await?;
+                        }
+                    }
                 }
                 _ = async { closed.wait_for(|err| err.is_some()).await.ok(); } => {
                     return Err(closed.borrow().clone().unwrap_or(Error::Closed))
