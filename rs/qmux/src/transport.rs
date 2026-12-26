@@ -11,7 +11,7 @@ pub trait Transport: Send + 'static {
     /// Send a message.
     fn send(&mut self, data: Bytes) -> impl std::future::Future<Output = Result<(), Error>> + Send;
 
-    /// Receive the next complete message.
+    /// Receive the next complete message. Must be cancel-safe.
     fn recv(&mut self) -> impl std::future::Future<Output = Result<Bytes, Error>> + Send;
 
     /// Gracefully close the transport.
@@ -22,15 +22,18 @@ pub trait Transport: Send + 'static {
 // Handles QMux frame delimiting to return complete frames as Bytes.
 #[cfg(feature = "tcp")]
 mod stream_transport {
-    use bytes::{BufMut, Bytes, BytesMut};
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+    use bytes::{Buf, Bytes, BytesMut};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
     use web_transport_proto::VarInt;
 
     use super::Transport;
     use crate::{Error, MAX_FRAME_PAYLOAD, MAX_FRAME_SIZE};
 
+    const READ_SIZE: usize = 8 * 1024;
+
     pub(crate) struct StreamTransport<T> {
-        reader: BufReader<tokio::io::ReadHalf<T>>,
+        reader: tokio::io::ReadHalf<T>,
+        buf: BytesMut,
         writer: BufWriter<tokio::io::WriteHalf<T>>,
     }
 
@@ -38,149 +41,58 @@ mod stream_transport {
         pub fn new(stream: T) -> Self {
             let (read, write) = tokio::io::split(stream);
             Self {
-                reader: BufReader::new(read),
+                reader: read,
+                buf: BytesMut::new(),
                 writer: BufWriter::new(write),
             }
         }
+    }
 
-        /// Read a varint, appending raw bytes to buf. Returns the decoded value.
-        async fn read_varint(&mut self, buf: &mut BytesMut) -> Result<VarInt, Error> {
-            let first = self.reader.read_u8().await?;
-            buf.put_u8(first);
+    /// Length of the QMux frame at the start of `buf`, or `None` until enough of it has arrived.
+    fn frame_len(buf: &[u8]) -> Result<Option<usize>, Error> {
+        let mut rest = buf;
+        let mut varint = || VarInt::decode(&mut rest).ok().map(VarInt::into_inner);
 
-            let tag = first >> 6;
-            let len = 1usize << tag;
+        let Some(frame_type) = varint() else {
+            return Ok(None);
+        };
 
-            if len == 1 {
-                return Ok(VarInt::try_from((first & 0x3f) as u64).unwrap());
+        // The varints after the type, then the cap on a length-prefixed payload, if any.
+        let (fields, max) = match frame_type {
+            // STREAM: id and optional offset. Without a length it can't be delimited.
+            0x08..=0x0f if frame_type & 0x02 == 0 => return Err(Error::Short),
+            0x08..=0x0f => (1 + (frame_type >> 2 & 1), Some(MAX_FRAME_PAYLOAD)),
+            // RESET_STREAM: id, code, final_size
+            0x04 => (3, None),
+            // STOP_SENDING, MAX_STREAM_DATA, STREAM_DATA_BLOCKED
+            0x05 | 0x11 | 0x15 => (2, None),
+            // MAX_DATA, MAX_STREAMS, DATA_BLOCKED, STREAMS_BLOCKED
+            0x10 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 => (1, None),
+            // CONNECTION_CLOSE / APPLICATION_CLOSE: code, frame_type, reason
+            0x1c | 0x1d => (2, Some(MAX_FRAME_SIZE)),
+            // DATAGRAM with length (0x30 has none), QX_TRANSPORT_PARAMETERS
+            0x31 | 0x3f5153300d0a0d0a => (0, Some(MAX_FRAME_SIZE)),
+            _ => return Err(Error::InvalidFrameType(frame_type)),
+        };
+
+        for _ in 0..fields {
+            if varint().is_none() {
+                return Ok(None);
             }
+        }
 
-            let start = buf.len();
-            buf.resize(start + len - 1, 0);
-            self.reader.read_exact(&mut buf[start..]).await?;
-
-            let mut raw = [0u8; 8];
-            raw[0] = first & 0x3f;
-            raw[1..len].copy_from_slice(&buf[start..start + len - 1]);
-
-            let value = match len {
-                2 => u16::from_be_bytes([raw[0], raw[1]]) as u64,
-                4 => u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as u64,
-                8 => u64::from_be_bytes(raw),
-                _ => unreachable!(),
+        let mut payload = 0;
+        if let Some(max) = max {
+            let Some(len) = varint() else {
+                return Ok(None);
             };
-
-            VarInt::try_from(value).map_err(|_| Error::Short)
-        }
-
-        /// Read exactly `len` bytes, appending to buf.
-        async fn read_bytes(&mut self, len: usize, buf: &mut BytesMut) -> Result<(), Error> {
-            let start = buf.len();
-            buf.resize(start + len, 0);
-            self.reader.read_exact(&mut buf[start..]).await?;
-            Ok(())
-        }
-
-        /// Read one complete QMux frame from the byte stream, returning raw bytes.
-        async fn recv_qmux_frame(&mut self) -> Result<Bytes, Error> {
-            let mut buf = BytesMut::new();
-            let frame_type = self.read_varint(&mut buf).await?.into_inner();
-
-            // STREAM frames: 0x08-0x0f
-            if (0x08..=0x0f).contains(&frame_type) {
-                let has_off = frame_type & 0x04 != 0;
-                let has_len = frame_type & 0x02 != 0;
-
-                self.read_varint(&mut buf).await?; // stream id
-
-                if has_off {
-                    self.read_varint(&mut buf).await?; // offset
-                }
-
-                if has_len {
-                    let len = self.read_varint(&mut buf).await?.into_inner() as usize;
-                    if len > MAX_FRAME_PAYLOAD {
-                        return Err(Error::FrameTooLarge);
-                    }
-                    self.read_bytes(len, &mut buf).await?;
-                } else {
-                    return Err(Error::Short);
-                }
-
-                return Ok(buf.freeze());
+            if len > max as u64 {
+                return Err(Error::FrameTooLarge);
             }
-
-            match frame_type {
-                // RESET_STREAM
-                0x04 => {
-                    self.read_varint(&mut buf).await?; // id
-                    self.read_varint(&mut buf).await?; // code
-                    self.read_varint(&mut buf).await?; // final_size
-                }
-                // STOP_SENDING
-                0x05 => {
-                    self.read_varint(&mut buf).await?; // id
-                    self.read_varint(&mut buf).await?; // code
-                }
-                // CONNECTION_CLOSE / APPLICATION_CLOSE
-                0x1c | 0x1d => {
-                    self.read_varint(&mut buf).await?; // code
-                    self.read_varint(&mut buf).await?; // frame_type
-                    let reason_len = self.read_varint(&mut buf).await?.into_inner() as usize;
-                    if reason_len > MAX_FRAME_SIZE {
-                        return Err(Error::FrameTooLarge);
-                    }
-                    self.read_bytes(reason_len, &mut buf).await?;
-                }
-                // MAX_DATA
-                0x10 => {
-                    self.read_varint(&mut buf).await?;
-                }
-                // MAX_STREAM_DATA
-                0x11 => {
-                    self.read_varint(&mut buf).await?; // id
-                    self.read_varint(&mut buf).await?; // max
-                }
-                // MAX_STREAMS (bidi/uni)
-                0x12 | 0x13 => {
-                    self.read_varint(&mut buf).await?;
-                }
-                // DATA_BLOCKED
-                0x14 => {
-                    self.read_varint(&mut buf).await?;
-                }
-                // STREAM_DATA_BLOCKED
-                0x15 => {
-                    self.read_varint(&mut buf).await?; // id
-                    self.read_varint(&mut buf).await?; // limit
-                }
-                // STREAMS_BLOCKED (bidi/uni)
-                0x16 | 0x17 => {
-                    self.read_varint(&mut buf).await?;
-                }
-                // DATAGRAM without length — can't delimit on a byte stream
-                0x30 => return Err(Error::InvalidFrameType(frame_type)),
-                // DATAGRAM with length
-                0x31 => {
-                    let len = self.read_varint(&mut buf).await?.into_inner() as usize;
-                    if len > MAX_FRAME_SIZE {
-                        return Err(Error::FrameTooLarge);
-                    }
-                    self.read_bytes(len, &mut buf).await?;
-                }
-                // QX_TRANSPORT_PARAMETERS
-                0x3f5153300d0a0d0a => {
-                    let len = self.read_varint(&mut buf).await?.into_inner() as usize;
-                    if len > MAX_FRAME_SIZE {
-                        return Err(Error::FrameTooLarge);
-                    }
-                    self.read_bytes(len, &mut buf).await?;
-                }
-                _ => return Err(Error::InvalidFrameType(frame_type)),
-            }
-
-            Ok(buf.freeze())
+            payload = len as usize;
         }
+
+        Ok(Some(buf.len() - rest.len() + payload))
     }
 
     impl<T: AsyncRead + AsyncWrite + Send + 'static> Transport for StreamTransport<T> {
@@ -190,13 +102,58 @@ mod stream_transport {
             Ok(())
         }
 
+        // Cancel-safe: a partial frame stays in `self.buf` when this future is dropped.
         async fn recv(&mut self) -> Result<Bytes, Error> {
-            self.recv_qmux_frame().await
+            loop {
+                if let Some(len) = frame_len(&self.buf)?.filter(|len| *len <= self.buf.len()) {
+                    // Copied so that a small frame held by a stream doesn't pin the read buffer.
+                    let frame = Bytes::copy_from_slice(&self.buf[..len]);
+                    self.buf.advance(len);
+                    return Ok(frame);
+                }
+
+                self.buf.reserve(READ_SIZE);
+                if self.reader.read_buf(&mut self.buf).await? == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+            }
         }
 
         async fn close(&mut self) -> Result<(), Error> {
             self.writer.shutdown().await?;
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::{future::Future, pin::pin, task::Poll};
+
+        use super::*;
+
+        #[tokio::test]
+        async fn recv_keeps_a_partial_frame_when_cancelled() {
+            // STREAM with offset and length: id 4, offset 1, "hello"; then MAX_DATA 7.
+            let wire = [0x0e, 4, 1, 5, b'h', b'e', b'l', b'l', b'o', 0x10, 7];
+            let (near, mut far) = tokio::io::duplex(64);
+            let mut transport = StreamTransport::new(near);
+
+            // Cancel a `recv()` after every byte, at each point inside the first frame.
+            for byte in &wire[..8] {
+                far.write_all(&[*byte]).await.unwrap();
+                let mut recv = pin!(transport.recv());
+                std::future::poll_fn(|cx| {
+                    assert!(recv.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+
+            far.write_all(&wire[8..]).await.unwrap();
+            assert_eq!(transport.recv().await.unwrap()[..], wire[..9]);
+            assert_eq!(transport.recv().await.unwrap()[..], wire[9..]);
+            drop(far);
+            assert!(transport.recv().await.is_err());
         }
     }
 }
