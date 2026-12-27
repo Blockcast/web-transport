@@ -112,3 +112,31 @@ export class Credit {
 		for (const { resolve } of waiters) resolve();
 	}
 }
+
+/** Which of the peer's stream indices have been used.
+ *
+ * Mirrors the Rust `UsedIds`. Stays within the stream limit, because an unused index gives no credit back.
+ */
+export class UsedIds {
+	#next = 0n;
+	/** Unused ranges below `#next`, as `[start, end)`. */
+	#skipped: [bigint, bigint][] = [];
+
+	/** True the first time `index` is named. */
+	firstUse(index: bigint): boolean {
+		if (index >= this.#next) {
+			if (index > this.#next) this.#skipped.push([this.#next, index]);
+			this.#next = index + 1n;
+			return true;
+		}
+		const i = this.#skipped.findIndex(([start, end]) => start <= index && index < end);
+		const range = this.#skipped[i];
+		if (!range) return false;
+		const [start, end] = range;
+		const rest: [bigint, bigint][] = [];
+		if (start < index) rest.push([start, index]);
+		if (index + 1n < end) rest.push([index + 1n, end]);
+		this.#skipped.splice(i, 1, ...rest);
+		return true;
+	}
+}

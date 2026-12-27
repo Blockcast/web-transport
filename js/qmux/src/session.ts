@@ -1,4 +1,4 @@
-import { Credit } from "./credit.ts";
+import { Credit, UsedIds } from "./credit.ts";
 import type { TransportParams, Version } from "./frame.ts";
 import * as Frame from "./frame.ts";
 import { DEFAULT_TRANSPORT_PARAMS, MAX_FRAME_PAYLOAD } from "./frame.ts";
@@ -147,6 +147,8 @@ export default class Session implements WebTransport {
 	// Stream count tracking via Credit (for receiving — our limits)
 	#recvBiCredit: Credit;
 	#recvUniCredit: Credit;
+	#usedBi = new UsedIds();
+	#usedUni = new UsedIds();
 
 	constructor(url: string | URL, options?: SessionOptions) {
 		if (options?.requireUnreliable) {
@@ -528,6 +530,12 @@ export default class Session implements WebTransport {
 				const credit = frame.id.dir === Stream.Dir.Bi ? this.#recvBiCredit : this.#recvUniCredit;
 				if (!credit.receiveUpTo(frame.id.index + 1n)) {
 					this.close({ closeCode: 1002, reason: "stream limit exceeded" });
+					return;
+				}
+				const used = frame.id.dir === Stream.Dir.Bi ? this.#usedBi : this.#usedUni;
+				if (!used.firstUse(frame.id.index)) {
+					// Already closed, ignore it.
+					this.#discardRecv(streamId, frame.data.byteLength);
 					return;
 				}
 			}

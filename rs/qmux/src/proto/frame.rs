@@ -286,9 +286,10 @@ impl Frame {
                 data.split_to(data.remaining())
             };
 
+            // Copied so that a small payload does not pin a large receive buffer.
             return Ok(Some(Frame::Stream(Stream {
                 id,
-                data: stream_data,
+                data: Bytes::copy_from_slice(&stream_data),
                 fin: has_fin,
             })));
         }
@@ -418,5 +419,23 @@ impl From<StopSending> for Frame {
 impl From<ConnectionClose> for Frame {
     fn from(close: ConnectionClose) -> Self {
         Frame::ConnectionClose(close)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_payload_does_not_hold_the_receive_buffer() {
+        // STREAM with a length, stream 2, one byte, then bytes we ignore.
+        let wire = Bytes::from(vec![0x0a, 0x02, 0x01, b'x', 0, 0, 0]);
+        let buffer = wire.as_ptr_range();
+        let Some(Frame::Stream(stream)) = Frame::decode(wire.clone(), Version::QMux00).unwrap()
+        else {
+            panic!("not a STREAM frame");
+        };
+        assert_eq!(&stream.data[..], b"x");
+        assert!(!buffer.contains(&stream.data.as_ptr()));
     }
 }

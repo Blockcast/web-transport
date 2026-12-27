@@ -155,3 +155,23 @@ test("a write stopped between frames gives back only the credit it claimed", asy
 	expect(bytes).toBe(20_000);
 	session.close();
 });
+
+test("a finished stream id is not reopened", async () => {
+	const session = new Session("https://example.test");
+	const ws = FakeSocket.last;
+	ws.open();
+
+	const incoming = session.incomingUnidirectionalStreams.getReader();
+	const next = async () => {
+		const { value } = await incoming.read();
+		const { value: chunk } = await (value as ReadableStream<Uint8Array>).getReader().read();
+		return new TextDecoder().decode(chunk);
+	};
+
+	// Lower ids may legitimately arrive after higher ones.
+	for (const index of [4n, 1n, 0n, 3n, 2n]) ws.receive(index, `${index}`, true);
+	for (let index = 0n; index <= 4n; index++) ws.receive(index, "again", true);
+	ws.receive(5n, "5", true);
+
+	for (const expected of ["4", "1", "0", "3", "2", "5"]) expect(await next()).toBe(expected);
+});
