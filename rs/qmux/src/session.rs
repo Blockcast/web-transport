@@ -1,6 +1,7 @@
 use std::{
     collections::{hash_map, HashMap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
 use crate::config::Config;
@@ -42,6 +43,9 @@ pub struct Session {
     // Shared connection-level recv credit (shared with RecvStreams)
     conn_recv_credit: Credit,
 }
+
+/// How long frames already received are still read after a failed `RESET_STREAM` send.
+const SEND_FAILED_GRACE: Duration = Duration::from_secs(1);
 
 /// Record why the session ended; the first reason wins. `watch::Sender::send`
 /// would drop it when nothing is waiting on `closed()` yet.
@@ -429,10 +433,16 @@ impl<T: Transport> SessionState<T> {
                         final_size: send.sent,
                     };
                     send.inbound_stopped.send(stop).ok();
-                    // A dead write side fails the next send; frames already received,
-                    // maybe the peer's CONNECTION_CLOSE, must still be read first.
                     let reset = Frame::from(reset).encode(self.config.version)?;
-                    self.transport.send(reset).await.ok();
+                    if let Err(err) = self.transport.send(reset).await {
+                        // Frames already received, maybe the peer's CONNECTION_CLOSE, must
+                        // still be read; but nothing else may ever report this failure.
+                        let closed = self.closed.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(SEND_FAILED_GRACE).await;
+                            set_closed(&closed, err);
+                        });
+                    }
                 }
             }
             Frame::ConnectionClose(close) => {
@@ -1867,5 +1877,22 @@ mod tests {
 
         let err = closed(&session).await;
         assert!(matches!(err, Error::ConnectionClosed { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_reset_send_ends_a_session_that_recv_leaves_open() {
+        let (session, peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"x").await.unwrap();
+        next_frame(&mut wire).await;
+
+        drop(wire); // sends now fail, while `peer` keeps recv() pending
+        let id = StreamId::new(0, StreamDir::Uni, false);
+        let code = VarInt::from(7u32);
+        deliver(&peer, StopSending { id, code });
+
+        let err = timeout(SEND_FAILED_GRACE * 5, session.closed()).await;
+        assert!(matches!(err, Ok(Error::Closed)), "{err:?}");
     }
 }
