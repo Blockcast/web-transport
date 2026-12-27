@@ -429,9 +429,10 @@ impl<T: Transport> SessionState<T> {
                         final_size: send.sent,
                     };
                     send.inbound_stopped.send(stop).ok();
-                    self.transport
-                        .send(Frame::from(reset).encode(self.config.version)?)
-                        .await?;
+                    // A dead write side fails the next send; frames already received,
+                    // maybe the peer's CONNECTION_CLOSE, must still be read first.
+                    let reset = Frame::from(reset).encode(self.config.version)?;
+                    self.transport.send(reset).await.ok();
                 }
             }
             Frame::ConnectionClose(close) => {
@@ -1087,6 +1088,11 @@ impl generic::SendStream for SendStream {
     fn finish(&mut self) -> Result<(), Self::Error> {
         if let Some(error) = &self.closed {
             return Err(error.clone());
+        }
+
+        // The session has already answered STOP_SENDING, so a FIN would be dropped.
+        if let Ok(stop) = self.inbound_stopped.try_recv() {
+            return Err(self.recv_stop(stop.code));
         }
 
         let frame = Stream {
@@ -1823,5 +1829,43 @@ mod tests {
         // Both hand back the next index: the dropped opens left no gap and took no credit.
         assert_eq!(session.open_uni_credit.try_claim_index().unwrap(), Some(8));
         assert_eq!(session.open_bi_credit.try_claim_index().unwrap(), Some(8));
+    }
+
+    #[tokio::test]
+    async fn finish_fails_once_the_peer_stopped_the_stream() {
+        let (session, peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"x").await.unwrap();
+        next_frame(&mut wire).await;
+
+        let id = StreamId::new(0, StreamDir::Uni, false);
+        let code = VarInt::from(7u32);
+        deliver(&peer, StopSending { id, code });
+        assert!(matches!(next_frame(&mut wire).await, Frame::ResetStream(_)));
+
+        assert!(matches!(send.finish(), Err(Error::StreamStop(c)) if c == code));
+    }
+
+    #[tokio::test]
+    async fn peer_close_reason_survives_a_failed_reset() {
+        let (session, peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"x").await.unwrap();
+        next_frame(&mut wire).await;
+
+        drop(wire); // the peer stops reading
+        let id = StreamId::new(0, StreamDir::Uni, false);
+        let code = VarInt::from(7u32);
+        deliver(&peer, StopSending { id, code });
+        let close = ConnectionClose {
+            code,
+            reason: "bye".to_string(),
+        };
+        deliver(&peer, close);
+
+        let err = closed(&session).await;
+        assert!(matches!(err, Error::ConnectionClosed { .. }), "{err:?}");
     }
 }
