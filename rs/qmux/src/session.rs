@@ -1390,12 +1390,13 @@ impl generic::RecvStream for RecvStream {
                 return Ok(Some(data));
             }
 
-            if self.fin {
-                return Ok(None);
-            }
-
+            // Before `fin`: `stop()` may have dropped data ahead of the end.
             if let Some(error) = &self.closed {
                 return Err(error.clone());
+            }
+
+            if self.fin {
+                return Ok(None);
             }
 
             tokio::select! {
@@ -2315,6 +2316,33 @@ mod tests {
         deliver(&peer, uni(0, "a", true));
         let mut recv = session.accept_uni().await.unwrap();
         assert_eq!(recv.read(&mut []).await.unwrap(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_read_after_stop_is_not_the_end_of_the_stream() {
+        let (session, peer, _wire) = connect(0);
+        // More than one piece.
+        for fin in [false, true] {
+            let mut frame = uni(0, "", fin);
+            frame.data = Bytes::from(vec![7; 10_000]);
+            deliver(&peer, frame);
+        }
+        deliver(&peer, uni(1, "", true));
+
+        let mut recv = session.accept_uni().await.unwrap();
+        // Once this one arrives, everything before it has been handled.
+        session.accept_uni().await.unwrap();
+
+        recv.read_chunk(1).await.unwrap();
+        recv.stop(7);
+        assert!(matches!(
+            recv.read_chunk(1).await,
+            Err(Error::StreamStop(_))
+        ));
+        assert!(matches!(
+            recv.read(&mut [0]).await,
+            Err(Error::StreamStop(_))
+        ));
     }
 
     #[tokio::test]
