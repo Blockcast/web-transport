@@ -305,6 +305,75 @@ for (const [limit, maxData] of [
 	});
 }
 
+test("streams that arrive after the app cancelled the incoming ones are refused", async () => {
+	const session = new Session("https://example.test", {
+		config: { maxData: 8n, maxStreamsBidi: 1n, maxStreamsUni: 1n },
+	});
+	const ws = FakeSocket.last;
+	ws.open();
+	await session.incomingUnidirectionalStreams.cancel();
+	await session.incomingBidirectionalStreams.cancel();
+	ws.sent = [];
+	const code = VarInt.from(0);
+	const reset = (id: Stream.Id): Frame.Any => ({ type: "reset_stream", id, code, finalSize: 0n });
+
+	// STREAM first. The slot comes back at the FIN, the data at once.
+	const uni = (index: bigint) => Stream.Id.create(index, Stream.Dir.Uni, true);
+	ws.receive(0n, "12345", false);
+	expect(ws.sent).toEqual([
+		{ type: "stop_sending", id: uni(0n), code },
+		{ type: "max_data", max: 13n },
+	]);
+	ws.sent = [];
+	ws.receive(0n, "", true);
+	expect(ws.sent).toEqual([{ type: "max_streams_uni", max: 2n }]);
+
+	// STREAM with FIN, then RESET_STREAM, as the only frame.
+	ws.sent = [];
+	ws.receive(1n, "", true);
+	ws.deliver(reset(uni(2n)));
+	expect(ws.sent).toEqual([
+		{ type: "stop_sending", id: uni(1n), code },
+		{ type: "max_streams_uni", max: 3n },
+		{ type: "stop_sending", id: uni(2n), code },
+		{ type: "max_streams_uni", max: 4n },
+	]);
+
+	// STOP_SENDING first, on a bidi stream: both halves are refused.
+	ws.sent = [];
+	const bidi = Stream.Id.create(0n, Stream.Dir.Bi, true);
+	ws.deliver({ type: "stop_sending", id: bidi, code: VarInt.from(7) });
+	expect(ws.sent).toEqual([{ type: "stop_sending", id: bidi, code }, reset(bidi)]);
+	ws.sent = [];
+	ws.deliver(reset(bidi));
+	expect(ws.sent).toEqual([{ type: "max_streams_bidi", max: 2n }]);
+	session.close();
+});
+
+for (const violation of ["stream limit", "local close"]) {
+	test(`nothing follows CONNECTION_CLOSE after a ${violation}`, async () => {
+		const session = new Session("https://example.test", { config: { maxData: 8n, maxStreamsUni: 1n } });
+		const ws = FakeSocket.last;
+		ws.open();
+		const writer = (await session.createUnidirectionalStream()).getWriter();
+		ws.bufferedAmount = 1 << 20; // the write waits for the socket to drain
+		writer.write(new Uint8Array(1)).catch(() => {});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		if (violation === "local close") session.close({ closeCode: 1002 });
+		else ws.receive(1n, "123456", false); // enough to return the window, were it discarded
+
+		ws.receive(0n, "123456", true);
+		ws.receive(0n, "123456789", true); // over the connection window
+		session.close();
+		ws.bufferedAmount = 0;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(ws.sent.map((frame) => frame.type)).toEqual(["transport_parameters", "connection_close"]);
+		expect((await session.closed).closeCode).toBe(1002);
+		await expect(session.createBidirectionalStream()).rejects.toThrow("Connection closed");
+	});
+}
+
 test("abort() right after close() sends nothing after the FIN", async () => {
 	const session = new Session("https://example.test");
 	const ws = FakeSocket.last;
@@ -318,4 +387,12 @@ test("abort() right after close() sends nothing after the FIN", async () => {
 	await aborted;
 	expect(ws.sent.map((frame) => frame.type)).toEqual(["transport_parameters", "stream", "stream"]);
 	session.close();
+});
+
+test("a STREAM frame on a stream only we can send on ends the session", () => {
+	new Session("https://example.test");
+	const ws = FakeSocket.last;
+	ws.open();
+	ws.receive(0n, "a", false, Stream.Dir.Uni, false);
+	expect(ws.sent.at(-1)?.type).toBe("connection_close");
 });
