@@ -20,6 +20,8 @@ export interface ResetStream {
 	type: "reset_stream";
 	id: Stream.Id;
 	code: VarInt;
+	/** Bytes sent on the stream. Not on the legacy `webtransport` wire. */
+	finalSize?: bigint;
 }
 
 export interface StopSending {
@@ -210,7 +212,7 @@ function encodeQMux(frame: Any): Uint8Array {
 
 		case "reset_stream": {
 			const frameType = VarInt.from(0x04);
-			const finalSize = VarInt.from(0);
+			const finalSize = VarInt.from(frame.finalSize ?? 0n);
 
 			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + 8 + 8), 0, 0);
 
@@ -500,10 +502,9 @@ function decodeQMux(buffer: Uint8Array): Any | null {
 		[v, buffer] = VarInt.decode(buffer);
 		const code = v;
 
-		// Skip final_size
 		[v, buffer] = VarInt.decode(buffer);
 
-		return { type: "reset_stream", id, code };
+		return { type: "reset_stream", id, code, finalSize: v.value };
 	}
 
 	// STOP_SENDING
