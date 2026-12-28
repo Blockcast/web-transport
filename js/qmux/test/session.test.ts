@@ -6,7 +6,8 @@ import { VarInt } from "../src/varint.ts";
 
 class FakeSocket {
 	static last: FakeSocket;
-	protocol = "qmux-00";
+	static version: Frame.Version = "qmux-00";
+	protocol = FakeSocket.version;
 	bufferedAmount = 0;
 	sent: Frame.Any[] = [];
 	onsent?: (frame: Frame.Any) => void;
@@ -18,7 +19,7 @@ class FakeSocket {
 	}
 
 	send(data: Uint8Array) {
-		const frame = Frame.decode(data, "qmux-00");
+		const frame = Frame.decode(data, this.protocol);
 		if (!frame) return;
 		this.sent.push(frame);
 		this.onsent?.(frame);
@@ -27,7 +28,7 @@ class FakeSocket {
 	close() {}
 
 	deliver(frame: Frame.Any) {
-		this.onmessage?.({ data: new Uint8Array(Frame.encode(frame, "qmux-00")).buffer });
+		this.onmessage?.({ data: new Uint8Array(Frame.encode(frame, this.protocol)).buffer });
 	}
 
 	receive(index: bigint, data: string, fin: boolean, dir: Stream.DirType = Stream.Dir.Uni, server = true) {
@@ -53,6 +54,15 @@ class FakeSocket {
 }
 
 globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+
+/** Open a session on the older `webtransport` wire. */
+function legacySession(): Session {
+	FakeSocket.version = "webtransport";
+	const session = new Session("https://example.test");
+	FakeSocket.version = "qmux-00";
+	FakeSocket.last.onopen?.();
+	return session;
+}
 
 test("data in flight after cancel() does not open a new stream", async () => {
 	const session = new Session("https://example.test", { config: { maxData: 8n } });
@@ -121,15 +131,15 @@ test("no data follows the RESET_STREAM that answers STOP_SENDING", async () => {
 
 	const writer = (await session.createUnidirectionalStream()).getWriter();
 	ws.bufferedAmount = 1 << 20; // the write waits for the socket to drain
-	const write = writer.write(new Uint8Array(1)).catch(() => {});
+	const write = writer.write(new Uint8Array(1)).catch((error) => error);
 	await new Promise((resolve) => setTimeout(resolve, 20));
 	ws.deliver({
 		type: "stop_sending",
 		id: Stream.Id.create(0n, Stream.Dir.Uni, false),
-		code: VarInt.from(0),
+		code: VarInt.from(7),
 	});
 	ws.bufferedAmount = 0;
-	await write;
+	expect(await write).toEqual(new Error("STOP_SENDING: 7"));
 
 	expect(ws.sent.map((frame) => frame.type)).toEqual(["transport_parameters", "reset_stream"]);
 });
@@ -145,7 +155,7 @@ test("a write stopped between frames gives back only the credit it claimed", asy
 		ws.onsent = undefined;
 		ws.deliver({ type: "stop_sending", id: frame.id, code: VarInt.from(0) });
 	};
-	await first.write(new Uint8Array(32_768)).catch(() => {});
+	await expect(first.write(new Uint8Array(32_768))).rejects.toThrow("STOP_SENDING: 0");
 
 	const second = (await session.createUnidirectionalStream()).getWriter();
 	second.write(new Uint8Array(20_000)).catch(() => {});
@@ -153,6 +163,28 @@ test("a write stopped between frames gives back only the credit it claimed", asy
 
 	const bytes = ws.sent.reduce((total, frame) => total + (frame.type === "stream" ? frame.data.byteLength : 0), 0);
 	expect(bytes).toBe(20_000);
+	session.close();
+});
+
+test("the older wire keeps stopped streams closed too", async () => {
+	const session = legacySession();
+	const ws = FakeSocket.last;
+
+	const incoming = session.incomingUnidirectionalStreams.getReader();
+	ws.receive(0n, "a", false);
+	await (await incoming.read()).value?.cancel();
+	ws.receive(0n, "late", true);
+	ws.receive(1n, "next", true);
+	const { value } = await (await incoming.read()).value.getReader().read();
+	expect(new TextDecoder().decode(value)).toBe("next");
+
+	ws.sent = [];
+	ws.onsent = (frame) => {
+		if (frame.type === "stream") ws.deliver({ type: "stop_sending", id: frame.id, code: VarInt.from(7) });
+	};
+	const writer = (await session.createUnidirectionalStream()).getWriter();
+	await expect(writer.write(new Uint8Array(32_768))).rejects.toThrow("STOP_SENDING: 7");
+	expect(ws.sent.map((frame) => frame.type)).toEqual(["stream", "reset_stream"]);
 	session.close();
 });
 
@@ -189,20 +221,17 @@ for (const [limit, maxData] of [
 		const { writable } = await session.createBidirectionalStream();
 		const writer = writable.getWriter();
 		const size = limit === "stream" ? 1_000_001 : 5;
-		let settled = false;
-		writer
-			.write(new Uint8Array(size))
-			.catch(() => {})
-			.then(() => {
-				settled = true;
-			});
+		let error: unknown;
+		writer.write(new Uint8Array(size)).catch((e) => {
+			error = e;
+		});
 		await new Promise((resolve) => setTimeout(resolve, 20));
-		expect(settled).toBe(false);
+		expect(error).toBeUndefined();
 
 		const id = Stream.Id.create(0n, Stream.Dir.Bi, false);
-		ws.deliver({ type: "stop_sending", id, code: VarInt.from(0) });
+		ws.deliver({ type: "stop_sending", id, code: VarInt.from(7) });
 		await new Promise((resolve) => setTimeout(resolve, 20));
-		expect(settled).toBe(true);
+		expect(error).toEqual(new Error("STOP_SENDING: 7"));
 
 		const sent = ws.sent.reduce((n, frame) => n + (frame.type === "stream" ? frame.data.byteLength : 0), 0);
 		const reset = ws.sent.find((frame) => frame.type === "reset_stream");
@@ -247,4 +276,46 @@ test("STOP_SENDING can be the first frame of a bidi stream", async () => {
 	ws.receive(0n, "late", true, Stream.Dir.Bi);
 	const { value: chunk } = await (value as WebTransportBidirectionalStream).readable.getReader().read();
 	expect(new TextDecoder().decode(chunk)).toBe("late");
+});
+
+for (const [limit, maxData] of [
+	["stream", 1_000_000n],
+	["connection", 4n],
+] as const) {
+	test(`abort() ends a write waiting for ${limit} credit`, async () => {
+		const session = new Session("https://example.test");
+		const ws = FakeSocket.last;
+		ws.open(maxData);
+
+		const writer = (await session.createUnidirectionalStream()).getWriter();
+		const write = writer.write(new Uint8Array(limit === "stream" ? 1_000_001 : 5)).catch((error) => error);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		const reason = new Error("changed my mind");
+		await writer.abort(reason);
+		expect(await write).toBe(reason);
+
+		const sent = ws.sent.reduce((n, frame) => n + (frame.type === "stream" ? frame.data.byteLength : 0), 0);
+		const id = Stream.Id.create(0n, Stream.Dir.Uni, false);
+		expect(ws.sent.filter((frame) => frame.type === "reset_stream")).toEqual([
+			{ type: "reset_stream", id, code: VarInt.from(0), finalSize: BigInt(sent) },
+		]);
+		expect(ws.sent.at(-1)?.type).toBe("reset_stream");
+		session.close();
+	});
+}
+
+test("abort() right after close() sends nothing after the FIN", async () => {
+	const session = new Session("https://example.test");
+	const ws = FakeSocket.last;
+	ws.open();
+
+	const writer = (await session.createUnidirectionalStream()).getWriter();
+	await writer.write(new Uint8Array(1));
+	const closed = writer.close();
+	const aborted = writer.abort();
+	await closed;
+	await aborted;
+	expect(ws.sent.map((frame) => frame.type)).toEqual(["transport_parameters", "stream", "stream"]);
+	session.close();
 });

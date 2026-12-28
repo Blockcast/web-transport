@@ -87,13 +87,20 @@ interface StreamFlowState {
 	recvConsumed: bigint;
 }
 
+/** The send half of a stream. */
+interface SendStream {
+	controller: WritableStreamDefaultController;
+	/** Aborted, with the error for a pending write, when the stream or the session ends early. */
+	cancel: AbortController;
+}
+
 export default class Session implements WebTransport {
 	#ws: WebSocket;
 	#isServer = false;
 	#closed?: Error;
 	#closeReason?: Error;
 
-	#sendStreams = new Map<bigint, WritableStreamDefaultController>();
+	#sendStreams = new Map<bigint, SendStream>();
 	#recvStreams = new Map<bigint, ReadableStreamDefaultController<Uint8Array>>();
 	// We sent STOP_SENDING: discard what still arrives, until the peer's FIN or RESET_STREAM.
 	#stoppedStreams = new Set<bigint>();
@@ -343,11 +350,10 @@ export default class Session implements WebTransport {
 		}
 	}
 
-	async #claimSendCredit(streamId: bigint, desired: bigint): Promise<bigint> {
+	async #claimSendCredit(streamId: bigint, desired: bigint, signal: AbortSignal): Promise<bigint> {
+		signal.throwIfAborted();
 		const flow = this.#streamFlow.get(streamId);
 		if (!flow) throw new Error("Stream closed");
-
-		const stopped = () => !this.#sendStreams.has(streamId);
 
 		while (true) {
 			// 1. Try stream credit
@@ -355,7 +361,7 @@ export default class Session implements WebTransport {
 			if (streamClaimed === 0n) {
 				if (this.#closed) throw this.#closeReason || new Error("Connection closed");
 				// Wait for stream credit, then release and retry to coordinate with conn credit
-				const claimed = await flow.sendCredit.claim(desired, stopped);
+				const claimed = await flow.sendCredit.claim(desired, signal);
 				flow.sendCredit.release(claimed);
 				continue;
 			}
@@ -365,7 +371,7 @@ export default class Session implements WebTransport {
 			if (connClaimed === 0n) {
 				flow.sendCredit.release(streamClaimed);
 				if (this.#closed) throw this.#closeReason || new Error("Connection closed");
-				const claimed = await this.#connCredit.claim(1n, stopped);
+				const claimed = await this.#connCredit.claim(1n, signal);
 				this.#connCredit.release(claimed);
 				continue;
 			}
@@ -558,38 +564,8 @@ export default class Session implements WebTransport {
 		}
 
 		if (id.dir === Stream.Dir.Bi) {
-			// Incoming bidirectional stream
-			const writer = new WritableStream<Uint8Array>({
-				start: (controller) => {
-					this.#sendStreams.set(streamId, controller);
-				},
-				write: async (chunk) => {
-					await Promise.race([this.#sendStreamData(id, chunk), this.closed]);
-				},
-				abort: (e) => {
-					console.warn("abort", e);
-					this.#sendReset(id, VarInt.from(0));
-
-					this.#sendStreams.delete(streamId);
-					this.#maybeDeleteStreamFlow(streamId);
-				},
-				close: async () => {
-					await Promise.race([
-						this.#sendFrame({
-							type: "stream",
-							id,
-							data: new Uint8Array(),
-							fin: true,
-						}),
-						this.closed,
-					]);
-
-					this.#sendStreams.delete(streamId);
-					this.#maybeDeleteStreamFlow(streamId);
-				},
-			});
-
-			this.#incomingBidirectionalStreams.enqueue({ readable: reader, writable: writer });
+			const writable = this.#createSendStream(id);
+			this.#incomingBidirectionalStreams.enqueue({ readable: reader, writable });
 		} else {
 			this.#incomingUnidirectionalStreams.enqueue(reader);
 		}
@@ -667,27 +643,52 @@ export default class Session implements WebTransport {
 	}
 
 	#handleStopSending(frame: Frame.StopSending) {
-		const streamId = frame.id.value.value;
 		// It can overtake the first STREAM frame of the peer's bidi stream.
 		if (this.#version === "qmux-00" && frame.id.dir === Stream.Dir.Bi) this.#openPeerStream(frame.id);
-		const stream = this.#sendStreams.get(streamId);
-		if (!stream) return;
 
-		stream.error(new Error(`STOP_SENDING: ${frame.code.value}`));
-		this.#sendStreams.delete(streamId);
-
-		// A write waiting for credit would otherwise not settle.
-		this.#streamFlow.get(streamId)?.sendCredit.wake();
-		this.#connCredit.wake();
-
-		this.#sendReset(frame.id, frame.code);
-
-		this.#maybeDeleteStreamFlow(streamId);
+		const stopped = new Error(`STOP_SENDING: ${frame.code.value}`);
+		this.#sendStreams.get(frame.id.value.value)?.controller.error(stopped);
+		this.#resetSendStream(frame.id, frame.code, stopped);
 	}
 
-	#sendReset(id: Stream.Id, code: VarInt) {
-		const finalSize = this.#streamFlow.get(id.value.value)?.sent ?? 0n;
-		this.#sendPriorityFrame({ type: "reset_stream", id, code, finalSize });
+	/** Create the send half of a stream, registered until it is closed or reset. */
+	#createSendStream(id: Stream.Id): WritableStream<Uint8Array> {
+		const streamId = id.value.value;
+		const cancel = new AbortController();
+
+		return new WritableStream<Uint8Array>({
+			start: (controller) => {
+				this.#sendStreams.set(streamId, { controller, cancel });
+				// Not in the sink's abort(), which waits for a write in flight: that may wait for credit.
+				controller.signal.addEventListener("abort", () => {
+					console.warn("abort", controller.signal.reason);
+					this.#resetSendStream(id, VarInt.from(0), controller.signal.reason);
+				});
+			},
+			write: async (chunk) => {
+				await Promise.race([this.#sendStreamData(id, chunk, cancel.signal), this.closed]);
+			},
+			close: async () => {
+				const fin: Frame.Data = { type: "stream", id, data: new Uint8Array(), fin: true };
+				await Promise.race([this.#sendFrame(fin, cancel.signal), this.closed]);
+			},
+		});
+	}
+
+	/** End a send half with RESET_STREAM, unless it is over. A pending write rejects with `reason`. */
+	#resetSendStream(id: Stream.Id, code: VarInt, reason: unknown) {
+		const streamId = id.value.value;
+		const stream = this.#sendStreams.get(streamId);
+		if (!stream) return;
+		this.#sendStreams.delete(streamId);
+
+		const flow = this.#streamFlow.get(streamId);
+		stream.cancel.abort(reason);
+		flow?.sendCredit.wake();
+		this.#connCredit.wake();
+
+		this.#sendPriorityFrame({ type: "reset_stream", id, code, finalSize: flow?.sent ?? 0n });
+		this.#maybeDeleteStreamFlow(streamId);
 	}
 
 	#sendTransportParameters() {
@@ -699,24 +700,19 @@ export default class Session implements WebTransport {
 		this.#ws.send(encoded);
 	}
 
-	async #sendStreamDataWithFlowControl(id: Stream.Id, streamId: bigint, data: Uint8Array) {
+	async #sendStreamDataWithFlowControl(id: Stream.Id, streamId: bigint, data: Uint8Array, signal: AbortSignal) {
 		for (let offset = 0; offset < data.byteLength; ) {
 			const remaining = data.byteLength - offset;
 			const chunkMax = Math.min(remaining, MAX_FRAME_PAYLOAD);
 
 			// Claim flow control credit (stream + connection)
-			const allowed = await this.#claimSendCredit(streamId, BigInt(chunkMax));
+			const allowed = await this.#claimSendCredit(streamId, BigInt(chunkMax), signal);
 			const sendable = Number(allowed);
 
 			const chunk = data.subarray(offset, offset + sendable);
 
 			try {
-				await this.#sendFrame({
-					type: "stream",
-					id,
-					data: chunk,
-					fin: false,
-				});
+				await this.#sendFrame({ type: "stream", id, data: chunk, fin: false }, signal);
 			} catch (e) {
 				// Return claimed credits on send failure
 				if (sendable > 0) {
@@ -731,41 +727,38 @@ export default class Session implements WebTransport {
 		}
 	}
 
-	async #sendStreamData(id: Stream.Id, data: Uint8Array) {
+	async #sendStreamData(id: Stream.Id, data: Uint8Array, signal: AbortSignal) {
 		const streamId = id.value.value;
 		if (this.#version === "qmux-00") {
-			await this.#sendStreamDataWithFlowControl(id, streamId, data);
+			await this.#sendStreamDataWithFlowControl(id, streamId, data, signal);
 		} else {
 			for (let offset = 0; offset < data.byteLength; offset += MAX_FRAME_PAYLOAD) {
 				const end = Math.min(offset + MAX_FRAME_PAYLOAD, data.byteLength);
 				const chunk = data.subarray(offset, end);
-				await this.#sendFrame({
-					type: "stream",
-					id,
-					data: chunk,
-					fin: false,
-				});
+				await this.#sendFrame({ type: "stream", id, data: chunk, fin: false }, signal);
 			}
 		}
 	}
 
-	async #sendFrame(frame: Frame.Any) {
+	async #sendFrame(frame: Frame.Data, signal: AbortSignal) {
+		// Nothing may follow a RESET_STREAM.
+		signal.throwIfAborted();
 		// Add some backpressure so we don't saturate the connection
 		while (this.#ws.bufferedAmount > 64 * 1024) {
 			await new Promise((resolve) => setTimeout(resolve, 10));
-		}
-
-		// Reset while we waited: nothing may follow a RESET_STREAM.
-		if (frame.type === "stream" && !this.#sendStreams.has(frame.id.value.value)) {
-			throw new Error("Stream closed");
+			signal.throwIfAborted();
 		}
 
 		const chunk = Frame.encode(frame, this.#version);
 		this.#ws.send(chunk);
 
-		if (frame.type === "stream") {
-			const flow = this.#streamFlow.get(frame.id.value.value);
-			if (flow) flow.sent += BigInt(frame.data.byteLength);
+		const streamId = frame.id.value.value;
+		const flow = this.#streamFlow.get(streamId);
+		if (flow) flow.sent += BigInt(frame.data.byteLength);
+
+		if (frame.fin) {
+			this.#sendStreams.delete(streamId);
+			this.#maybeDeleteStreamFlow(streamId);
 		}
 	}
 
@@ -798,35 +791,7 @@ export default class Session implements WebTransport {
 			});
 		}
 
-		const writer = new WritableStream<Uint8Array>({
-			start: (controller) => {
-				this.#sendStreams.set(streamIdVal, controller);
-			},
-			write: async (chunk) => {
-				await Promise.race([this.#sendStreamData(streamId, chunk), this.closed]);
-			},
-			abort: (e) => {
-				console.warn("abort", e);
-				this.#sendReset(streamId, VarInt.from(0));
-
-				this.#sendStreams.delete(streamIdVal);
-				this.#maybeDeleteStreamFlow(streamIdVal);
-			},
-			close: async () => {
-				await Promise.race([
-					this.#sendFrame({
-						type: "stream",
-						id: streamId,
-						data: new Uint8Array(),
-						fin: true,
-					}),
-					this.closed,
-				]);
-
-				this.#sendStreams.delete(streamIdVal);
-				this.#maybeDeleteStreamFlow(streamIdVal);
-			},
-		});
+		const writable = this.#createSendStream(streamId);
 
 		const reader = new ReadableStream<Uint8Array>({
 			start: (controller) => {
@@ -844,7 +809,7 @@ export default class Session implements WebTransport {
 			},
 		});
 
-		return { readable: reader, writable: writer };
+		return { readable: reader, writable };
 	}
 
 	async createUnidirectionalStream(): Promise<WritableStream<Uint8Array>> {
@@ -871,39 +836,7 @@ export default class Session implements WebTransport {
 			});
 		}
 
-		const session = this;
-
-		const writer = new WritableStream<Uint8Array>({
-			start: (controller) => {
-				session.#sendStreams.set(streamIdVal, controller);
-			},
-			async write(chunk) {
-				await Promise.race([session.#sendStreamData(streamId, chunk), session.closed]);
-			},
-			abort(e) {
-				console.warn("abort", e);
-				session.#sendReset(streamId, VarInt.from(0));
-
-				session.#sendStreams.delete(streamIdVal);
-				session.#maybeDeleteStreamFlow(streamIdVal);
-			},
-			async close() {
-				await Promise.race([
-					session.#sendFrame({
-						type: "stream",
-						id: streamId,
-						data: new Uint8Array(),
-						fin: true,
-					}),
-					session.closed,
-				]);
-
-				session.#sendStreams.delete(streamIdVal);
-				session.#maybeDeleteStreamFlow(streamIdVal);
-			},
-		});
-
-		return writer;
+		return this.#createSendStream(streamId);
 	}
 
 	#close(code: number, reason: string) {
@@ -919,9 +852,10 @@ export default class Session implements WebTransport {
 		try {
 			this.#incomingUnidirectionalStreams.close();
 		} catch {}
-		for (const c of this.#sendStreams.values()) {
+		for (const { controller, cancel } of this.#sendStreams.values()) {
+			cancel.abort(this.#closed);
 			try {
-				c.error(this.#closed);
+				controller.error(this.#closed);
 			} catch {}
 		}
 		for (const c of this.#recvStreams.values()) {

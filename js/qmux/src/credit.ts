@@ -27,13 +27,14 @@ export class Credit {
 	}
 
 	/** Claim up to `limit` units, waiting until credit is available.
-	 *  Rejects if the credit has been closed, or once `cancelled` returns true (see `wake`).
-	 *  Returns 0n for zero-limit requests. */
-	async claim(limit: bigint, cancelled?: () => boolean): Promise<bigint> {
+	 *  Rejects if the credit has been closed, or with the reason of an aborted `signal`,
+	 *  which is seen once `wake` is called. Returns 0n for zero-limit requests. */
+	async claim(limit: bigint, signal?: AbortSignal): Promise<bigint> {
 		if (limit === 0n) return 0n;
 
 		while (true) {
-			if (this.#closed || cancelled?.()) throw new Error("closed");
+			signal?.throwIfAborted();
+			if (this.#closed) throw new Error("closed");
 
 			const claimed = this.tryClaim(limit);
 			if (claimed > 0n) return claimed;
@@ -68,7 +69,7 @@ export class Credit {
 		for (const { reject } of waiters) reject(err);
 	}
 
-	/** Make waiting `claim()` calls check again whether they were cancelled. */
+	/** Make waiting `claim()` calls check their signal again. */
 	wake(): void {
 		this.#wake();
 	}
