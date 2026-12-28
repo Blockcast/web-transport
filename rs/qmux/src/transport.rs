@@ -217,10 +217,8 @@ mod ws_transport {
                     }
                     tungstenite::Message::Ping(data) => {
                         use futures::SinkExt;
-                        self.ws
-                            .send(tungstenite::Message::Pong(data))
-                            .await
-                            .map_err(|_| Error::Closed)?;
+                        // A failed reply must not hide what is still to be read.
+                        self.ws.send(tungstenite::Message::Pong(data)).await.ok();
                         continue;
                     }
                     tungstenite::Message::Text(_)

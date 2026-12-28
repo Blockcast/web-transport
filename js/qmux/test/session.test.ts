@@ -175,3 +175,76 @@ test("a finished stream id is not reopened", async () => {
 
 	for (const expected of ["4", "1", "0", "3", "2", "5"]) expect(await next()).toBe(expected);
 });
+
+for (const [limit, maxData] of [
+	["stream", 1_000_000n],
+	["connection", 4n],
+] as const) {
+	test(`STOP_SENDING ends a write waiting for ${limit} credit`, async () => {
+		const session = new Session("https://example.test");
+		const ws = FakeSocket.last;
+		ws.open(maxData);
+
+		// The receive side stays open, so the stream's flow state survives.
+		const { writable } = await session.createBidirectionalStream();
+		const writer = writable.getWriter();
+		const size = limit === "stream" ? 1_000_001 : 5;
+		let settled = false;
+		writer
+			.write(new Uint8Array(size))
+			.catch(() => {})
+			.then(() => {
+				settled = true;
+			});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(settled).toBe(false);
+
+		const id = Stream.Id.create(0n, Stream.Dir.Bi, false);
+		ws.deliver({ type: "stop_sending", id, code: VarInt.from(0) });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(settled).toBe(true);
+
+		const sent = ws.sent.reduce((n, frame) => n + (frame.type === "stream" ? frame.data.byteLength : 0), 0);
+		const reset = ws.sent.find((frame) => frame.type === "reset_stream");
+		expect(reset?.finalSize).toBe(BigInt(sent));
+		expect(sent).toBeGreaterThan(0);
+		session.close();
+	});
+}
+
+test("RESET_STREAM can be the only frame of a stream", async () => {
+	const session = new Session("https://example.test", { config: { maxStreamsUni: 1n } });
+	const ws = FakeSocket.last;
+	ws.open();
+
+	const reset: Frame.ResetStream = {
+		type: "reset_stream",
+		id: Stream.Id.create(0n, Stream.Dir.Uni, true),
+		code: VarInt.from(7),
+	};
+	ws.deliver(reset);
+	ws.deliver(reset); // a repeat gives nothing more back
+
+	const { value } = await session.incomingUnidirectionalStreams.getReader().read();
+	await expect((value as ReadableStream<Uint8Array>).getReader().read()).rejects.toThrow("RESET_STREAM: 7");
+	expect(ws.sent.filter((frame) => frame.type === "max_streams_uni")).toEqual([{ type: "max_streams_uni", max: 2n }]);
+});
+
+test("STOP_SENDING can be the first frame of a bidi stream", async () => {
+	const session = new Session("https://example.test");
+	const ws = FakeSocket.last;
+	ws.open();
+
+	const id = Stream.Id.create(0n, Stream.Dir.Bi, true);
+	ws.deliver({ type: "stop_sending", id, code: VarInt.from(7) });
+	expect(ws.sent.at(-1)?.type).toBe("reset_stream");
+
+	const { value } = await session.incomingBidirectionalStreams.getReader().read();
+	const writer = (value as WebTransportBidirectionalStream).writable.getWriter();
+	await expect(writer.write(new Uint8Array(1))).rejects.toThrow("STOP_SENDING: 7");
+
+	// The data it overtook still arrives.
+	ws.receive(0n, "late", true, Stream.Dir.Bi);
+	const { value: chunk } = await (value as WebTransportBidirectionalStream).readable.getReader().read();
+	expect(new TextDecoder().decode(chunk)).toBe("late");
+});
