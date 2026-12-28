@@ -22,7 +22,7 @@ pub trait Transport: Send + 'static {
 // Handles QMux frame delimiting to return complete frames as Bytes.
 #[cfg(feature = "tcp")]
 mod stream_transport {
-    use bytes::{Buf, Bytes, BytesMut};
+    use bytes::{Bytes, BytesMut};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
     use web_transport_proto::VarInt;
 
@@ -106,10 +106,8 @@ mod stream_transport {
         async fn recv(&mut self) -> Result<Bytes, Error> {
             loop {
                 if let Some(len) = frame_len(&self.buf)?.filter(|len| *len <= self.buf.len()) {
-                    // Copied so that a small frame held by a stream doesn't pin the read buffer.
-                    let frame = Bytes::copy_from_slice(&self.buf[..len]);
-                    self.buf.advance(len);
-                    return Ok(frame);
+                    // No copy here: the decoder copies STREAM payloads, so nothing keeps the read buffer pinned.
+                    return Ok(self.buf.split_to(len).freeze());
                 }
 
                 self.buf.reserve(READ_SIZE);

@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map, HashMap, VecDeque},
+    collections::{hash_map, BTreeMap, HashMap, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -58,6 +58,43 @@ fn set_closed(closed: &watch::Sender<Option<Error>>, err: Error) {
     });
 }
 
+/// Which of the peer's stream indices have been used.
+///
+/// Stays within the stream limit, because an unused index gives no credit back.
+#[derive(Default)]
+struct UsedIds {
+    next: u64,
+    /// Unused ranges below `next`, as `start -> end` (exclusive).
+    skipped: BTreeMap<u64, u64>,
+}
+
+impl UsedIds {
+    /// True the first time `index` is named.
+    fn first_use(&mut self, index: u64) -> bool {
+        if index >= self.next {
+            if index > self.next {
+                self.skipped.insert(self.next, index);
+            }
+            self.next = index + 1;
+            return true;
+        }
+        let Some((&start, &end)) = self.skipped.range(..=index).next_back() else {
+            return false;
+        };
+        if index >= end {
+            return false;
+        }
+        self.skipped.remove(&start);
+        if start < index {
+            self.skipped.insert(start, index);
+        }
+        if index + 1 < end {
+            self.skipped.insert(index + 1, end);
+        }
+        true
+    }
+}
+
 struct SessionState<T: Transport> {
     transport: T,
     config: Config,
@@ -89,6 +126,8 @@ struct SessionState<T: Transport> {
     open_uni_credit: Credit,
     recv_bi_credit: Credit,
     recv_uni_credit: Credit,
+    used_bi: UsedIds,
+    used_uni: UsedIds,
 }
 
 impl<T: Transport> SessionState<T> {
@@ -278,12 +317,21 @@ impl<T: Transport> SessionState<T> {
                         // not the count of seen streams. A peer opening stream index N
                         // implicitly opens all streams 0..N.
                         if self.config.version == Version::QMux00 {
-                            let credit = match stream.id.dir() {
-                                StreamDir::Bi => &self.recv_bi_credit,
-                                StreamDir::Uni => &self.recv_uni_credit,
+                            let (credit, used) = match stream.id.dir() {
+                                StreamDir::Bi => (&self.recv_bi_credit, &mut self.used_bi),
+                                StreamDir::Uni => (&self.recv_uni_credit, &mut self.used_uni),
                             };
                             if !credit.receive_up_to(stream.id.index() + 1) {
                                 return Err(Error::StreamLimitExceeded);
+                            }
+                            if !used.first_use(stream.id.index()) {
+                                // Already closed, ignore it.
+                                discard(
+                                    &self.conn_recv_credit,
+                                    &self.outbound_priority.0,
+                                    data_len,
+                                );
+                                return Ok(());
                             }
                         }
 
@@ -398,10 +446,11 @@ impl<T: Transport> SessionState<T> {
                     }
                     hash_map::Entry::Occupied(mut e) => {
                         let fin = stream.fin;
-                        if !e.get().stopped {
-                            e.get_mut().inbound_data.send(stream).ok();
-                        } else {
+                        if e.get().stopped {
                             discard(&self.conn_recv_credit, &self.outbound_priority.0, data_len);
+                        } else if data_len > 0 || fin {
+                            // An empty frame without FIN has nothing to deliver.
+                            e.get_mut().inbound_data.send(stream).ok();
                         }
                         if fin {
                             e.remove();
@@ -618,6 +667,8 @@ impl Session {
             open_uni_credit: open_uni_credit.clone(),
             recv_bi_credit: recv_bi_credit.clone(),
             recv_uni_credit: recv_uni_credit.clone(),
+            used_bi: UsedIds::default(),
+            used_uni: UsedIds::default(),
         };
 
         let session = Session {
@@ -1898,5 +1949,58 @@ mod tests {
 
         let err = timeout(SEND_FAILED_GRACE * 5, session.closed()).await;
         assert!(matches!(err, Ok(Error::Closed)), "{err:?}");
+    }
+
+    fn uni(index: u64, data: &'static str, fin: bool) -> Stream {
+        Stream {
+            id: StreamId::new(index, StreamDir::Uni, true),
+            data: Bytes::from_static(data.as_bytes()),
+            fin,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_id_is_accepted_only_once() {
+        let (session, peer, _wire) = connect(0);
+
+        // Lower ids may legitimately arrive after higher ones.
+        for index in [4, 1, 0, 3, 2] {
+            deliver(&peer, uni(index, "a", true));
+        }
+        deliver(&peer, uni(5, "a", false));
+        deliver(
+            &peer,
+            ResetStream {
+                id: StreamId::new(5, StreamDir::Uni, true),
+                code: VarInt::from(0u32),
+                final_size: 1,
+            },
+        );
+        for index in 0..=5 {
+            deliver(&peer, uni(index, "again", true));
+        }
+        deliver(&peer, uni(6, "a", true));
+
+        for expected in [4, 1, 0, 3, 2, 5, 6] {
+            let recv = timeout(Duration::from_secs(1), session.accept_uni()).await;
+            assert_eq!(recv.unwrap().unwrap().id.index(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_frames_are_not_queued() {
+        let (session, peer, _wire) = connect(0);
+
+        for _ in 0..4 {
+            deliver(&peer, uni(0, "", false));
+        }
+        deliver(&peer, uni(0, "", true));
+        deliver(&peer, uni(1, "", true));
+
+        let first = session.accept_uni().await.unwrap();
+        // Once this one arrives, everything before it has been handled.
+        session.accept_uni().await.unwrap();
+        // The frame that opened the stream, and the FIN.
+        assert_eq!(first.inbound_data.len(), 2);
     }
 }
