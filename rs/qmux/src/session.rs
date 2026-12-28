@@ -1,6 +1,6 @@
 use std::{
     collections::{hash_map, BTreeMap, HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -11,7 +11,7 @@ use crate::{
     ConnectionClose, Error, Frame, ResetStream, StopSending, Stream, StreamDir, StreamId,
     TransportParams, Version, MAX_FRAME_PAYLOAD,
 };
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::sync::{mpsc, watch};
 use web_transport_proto::VarInt;
 use web_transport_trait as generic;
@@ -263,6 +263,7 @@ impl<T: Transport> SessionState<T> {
                     // Keep the entry until the peer's FIN or RESET_STREAM, or data
                     // still in flight would look like a new stream.
                     recv.stopped = true;
+                    std::mem::take(&mut *recv.queued.lock().unwrap());
                 }
             }
             _ => {}
@@ -335,8 +336,9 @@ impl<T: Transport> SessionState<T> {
                             }
                         }
 
-                        let (tx, rx) = mpsc::unbounded_channel();
+                        let (tx, rx) = mpsc::channel(1);
                         let (tx2, rx2) = mpsc::unbounded_channel();
+                        let queued = Arc::<Mutex<Inbound>>::default();
 
                         // Determine initial stream recv window
                         let recv_window = if self.config.version == Version::QMux00 {
@@ -369,6 +371,7 @@ impl<T: Transport> SessionState<T> {
                         });
 
                         let recv_backend = RecvState {
+                            queued: queued.clone(),
                             inbound_data: tx,
                             inbound_reset: tx2,
                             recv_credit: recv_credit.clone(),
@@ -378,6 +381,7 @@ impl<T: Transport> SessionState<T> {
 
                         let recv_frontend = RecvStream {
                             id: stream.id,
+                            queued,
                             inbound_data: rx,
                             inbound_reset: rx2,
                             outbound_priority: self.outbound_priority.0.clone(),
@@ -437,22 +441,19 @@ impl<T: Transport> SessionState<T> {
                             }
                         };
 
-                        let fin = stream.fin;
-                        recv_backend.inbound_data.send(stream).ok();
+                        recv_backend.queue(&stream);
 
-                        if !fin {
+                        if !stream.fin {
                             e.insert(recv_backend);
                         }
                     }
-                    hash_map::Entry::Occupied(mut e) => {
-                        let fin = stream.fin;
+                    hash_map::Entry::Occupied(e) => {
                         if e.get().stopped {
                             discard(&self.conn_recv_credit, &self.outbound_priority.0, data_len);
-                        } else if data_len > 0 || fin {
-                            // An empty frame without FIN has nothing to deliver.
-                            e.get_mut().inbound_data.send(stream).ok();
+                        } else {
+                            e.get().queue(&stream);
                         }
-                        if fin {
+                        if stream.fin {
                             e.remove();
                         }
                     }
@@ -848,7 +849,8 @@ impl generic::Session for Session {
             },
         };
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(1);
+        let queued = Arc::<Mutex<Inbound>>::default();
         let recv_window = if self.config.version == Version::QMux00 {
             self.config.max_stream_data_bidi_local
         } else {
@@ -856,6 +858,7 @@ impl generic::Session for Session {
         };
         let recv_credit = Credit::new(recv_window);
         let recv_backend = RecvState {
+            queued: queued.clone(),
             inbound_data: tx,
             inbound_reset: tx2,
             recv_credit: recv_credit.clone(),
@@ -864,6 +867,7 @@ impl generic::Session for Session {
         };
         let recv_frontend = RecvStream {
             id,
+            queued,
             inbound_data: rx,
             inbound_reset: rx2,
             outbound_priority: self.outbound_priority.clone(),
@@ -1190,13 +1194,37 @@ impl generic::SendStream for SendStream {
     }
 }
 
+/// Received data the app has not taken yet.
+///
+/// One buffer per stream, so the memory held does not grow with the number of frames.
+#[derive(Default)]
+struct Inbound {
+    data: BytesMut,
+    fin: bool,
+}
+
 pub(crate) struct RecvState {
-    inbound_data: mpsc::UnboundedSender<Stream>,
+    queued: Arc<Mutex<Inbound>>,
+    /// Wakes the reader: `queued` changed.
+    inbound_data: mpsc::Sender<()>,
     inbound_reset: mpsc::UnboundedSender<ResetStream>,
     recv_credit: Credit,
     /// We sent STOP_SENDING: discard what still arrives.
     stopped: bool,
     _slot: Option<Arc<StreamSlot>>,
+}
+
+impl RecvState {
+    /// Copies the payload, so nothing keeps the receive buffer it came from.
+    fn queue(&self, stream: &Stream) {
+        {
+            let mut queued = self.queued.lock().unwrap();
+            queued.data.extend_from_slice(&stream.data);
+            queued.fin |= stream.fin;
+        }
+        // Full means a wake is already pending.
+        self.inbound_data.try_send(()).ok();
+    }
 }
 
 /// One of the peer's streams against our limit. The app's `RecvStream` and the
@@ -1233,7 +1261,8 @@ pub struct RecvStream {
     version: Version,
 
     outbound_priority: mpsc::UnboundedSender<Frame>, // STOP_SENDING
-    inbound_data: mpsc::UnboundedReceiver<Stream>,
+    queued: Arc<Mutex<Inbound>>,
+    inbound_data: mpsc::Receiver<()>,
     inbound_reset: mpsc::UnboundedReceiver<ResetStream>,
 
     buffer: Bytes,
@@ -1256,6 +1285,13 @@ impl RecvStream {
 
         self.closed = Some(Error::StreamReset(code));
         Error::StreamReset(code)
+    }
+
+    /// Move what has arrived into the empty `buffer`.
+    fn take_queued(&mut self) {
+        let mut queued = self.queued.lock().unwrap();
+        self.buffer = std::mem::take(&mut queued.data).freeze();
+        self.fin |= queued.fin;
     }
 
     /// Report consumed bytes to flow control, sending window updates as needed.
@@ -1294,6 +1330,11 @@ impl generic::RecvStream for RecvStream {
 
     async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>, Self::Error> {
         loop {
+            // Before `fin`, which `closed()` sets while data is still queued.
+            if self.buffer.is_empty() && self.closed.is_none() {
+                self.take_queued();
+            }
+
             if !self.buffer.is_empty() {
                 let to_read = max.min(self.buffer.len());
                 let data = self.buffer.split_to(to_read);
@@ -1313,11 +1354,7 @@ impl generic::RecvStream for RecvStream {
             }
 
             tokio::select! {
-                Some(stream) = self.inbound_data.recv() => {
-                    assert_eq!(stream.id, self.id);
-                    self.fin = stream.fin;
-                    self.buffer = stream.data;
-                }
+                Some(()) = self.inbound_data.recv() => {}
                 Some(reset) = self.inbound_reset.recv() => {
                     return Err(self.recv_reset(reset.code));
                 }
@@ -1367,6 +1404,7 @@ impl generic::RecvStream for RecvStream {
         }
 
         loop {
+            self.fin |= self.queued.lock().unwrap().fin;
             if self.fin {
                 return Ok(());
             }
@@ -1375,11 +1413,7 @@ impl generic::RecvStream for RecvStream {
                 Some(reset) = self.inbound_reset.recv() => {
                     return Err(self.recv_reset(reset.code));
                 }
-                Some(stream) = self.inbound_data.recv() => {
-                    assert_eq!(stream.id, self.id);
-                    self.buffer = stream.data;
-                    self.fin = stream.fin;
-                }
+                Some(()) = self.inbound_data.recv() => {}
                 else => {
                     return Err(Error::Closed);
                 }
@@ -1988,19 +2022,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_frames_are_not_queued() {
+    async fn a_stopped_stream_drops_its_unread_data() {
+        let (_peer, inbound) = mpsc::unbounded_channel();
+        let (sent, _wire) = mpsc::unbounded_channel();
+        let config = Config::new(Version::QMux00, None);
+        let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
+
+        backend.recv_frame(uni(0, "a", false).into()).await.unwrap();
+        session.accept_uni().await.unwrap().stop(7);
+        let stop = backend.outbound_priority.1.try_recv().unwrap();
+        backend.send_frame(stop).await.unwrap();
+
+        let recv = backend.recv_streams.values().next().unwrap();
+        assert!(recv.queued.lock().unwrap().data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn small_frames_share_one_buffer() {
         let (session, peer, _wire) = connect(0);
 
-        for _ in 0..4 {
-            deliver(&peer, uni(0, "", false));
+        for data in ["a", "", "b", "c"] {
+            deliver(&peer, uni(0, data, false));
         }
-        deliver(&peer, uni(0, "", true));
+        deliver(&peer, uni(0, "d", true));
         deliver(&peer, uni(1, "", true));
 
-        let first = session.accept_uni().await.unwrap();
+        let mut first = session.accept_uni().await.unwrap();
         // Once this one arrives, everything before it has been handled.
         session.accept_uni().await.unwrap();
-        // The frame that opened the stream, and the FIN.
-        assert_eq!(first.inbound_data.len(), 2);
+
+        // Waiting for the end of the stream must not take the unread data.
+        first.closed().await.unwrap();
+        let data = first.read_chunk(usize::MAX).await.unwrap();
+        assert_eq!(data.as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(first.read_chunk(usize::MAX).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn queued_data_does_not_hold_the_receive_buffer() {
+        for version in [Version::QMux00, Version::WebTransport] {
+            let (peer, inbound) = mpsc::unbounded_channel();
+            let (sent, _wire) = mpsc::unbounded_channel();
+            let session = Session::connect(Pipe { inbound, sent }, Config::new(version, None));
+
+            let frame: Frame = uni(0, "x", true).into();
+            let wire = frame.encode(version).unwrap();
+            peer.send(wire.clone()).unwrap();
+
+            let mut recv = session.accept_uni().await.unwrap();
+            let data = recv.read_chunk(usize::MAX).await.unwrap().unwrap();
+            assert_eq!(&data[..], b"x");
+            assert!(!wire.as_ptr_range().contains(&data.as_ptr()), "{version:?}");
+        }
     }
 }

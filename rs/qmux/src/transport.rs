@@ -106,7 +106,7 @@ mod stream_transport {
         async fn recv(&mut self) -> Result<Bytes, Error> {
             loop {
                 if let Some(len) = frame_len(&self.buf)?.filter(|len| *len <= self.buf.len()) {
-                    // No copy here: the decoder copies STREAM payloads, so nothing keeps the read buffer pinned.
+                    // No copy here: the session copies STREAM payloads, so nothing keeps the read buffer pinned.
                     return Ok(self.buf.split_to(len).freeze());
                 }
 
