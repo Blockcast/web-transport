@@ -252,16 +252,16 @@ impl<T: Transport> SessionState<T> {
         Ok(())
     }
 
-    /// Send what was queued when the session closed, the CONNECTION_CLOSE of `close()` included.
-    /// Nothing queued later, so that teardown is not postponed.
+    /// Send what was queued when the session closed: data first, so that the CONNECTION_CLOSE of
+    /// `close()` does not overtake it. Nothing queued later, so that teardown is not postponed.
     async fn flush(&mut self) -> Result<(), Error> {
-        for _ in 0..self.outbound_priority.1.len() {
-            if let Ok(frame) = self.outbound_priority.1.try_recv() {
+        for _ in 0..self.outbound.1.len() {
+            if let Ok(frame) = self.outbound.1.try_recv() {
                 self.send_frame(frame).await?;
             }
         }
-        for _ in 0..self.outbound.1.len() {
-            if let Ok(frame) = self.outbound.1.try_recv() {
+        for _ in 0..self.outbound_priority.1.len() {
+            if let Ok(frame) = self.outbound_priority.1.try_recv() {
                 self.send_frame(frame).await?;
             }
         }
@@ -2155,6 +2155,26 @@ mod tests {
 
         assert_eq!(left.load(std::sync::atomic::Ordering::SeqCst), 100);
         next_frame(&mut wire).await; // transport parameters
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::ConnectionClose(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn data_queued_before_close_is_sent_ahead_of_it() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"first").await.unwrap();
+        next_frame(&mut wire).await;
+
+        send.write(b"last").await.unwrap();
+        send.finish().unwrap();
+        session.close(7, "bye");
+
+        assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.data == "last"));
+        assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.fin));
         assert!(matches!(
             next_frame(&mut wire).await,
             Frame::ConnectionClose(_)
