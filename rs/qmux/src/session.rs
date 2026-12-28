@@ -300,12 +300,10 @@ impl<T: Transport> SessionState<T> {
                     self.send_streams.remove(&stream.id);
                 }
             }
-            Frame::StopSending(stop) => {
-                // Late data for our own stream is recognized by its id. A peer's stream keeps
-                // its entry until FIN or RESET_STREAM, or that data would look like a new stream.
-                if stop.id.server_initiated() == self.is_server {
-                    self.recv_streams.remove(&stop.id);
-                }
+            // Late data for our own stream is recognized by its id. A peer's stream keeps
+            // its entry until FIN or RESET_STREAM, or that data would look like a new stream.
+            Frame::StopSending(stop) if stop.id.server_initiated() == self.is_server => {
+                self.recv_streams.remove(&stop.id);
             }
             _ => {}
         };
