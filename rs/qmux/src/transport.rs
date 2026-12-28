@@ -236,6 +236,27 @@ mod ws_transport {
             Ok(())
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use futures::SinkExt;
+        use tokio_tungstenite::WebSocketStream;
+        use tungstenite::{protocol::Role, Message};
+
+        use super::*;
+
+        #[tokio::test]
+        async fn a_failed_pong_does_not_hide_what_follows() {
+            let (near, far) = tokio::io::duplex(1024);
+            let mut peer = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+            peer.send(Message::Ping(Bytes::new())).await.unwrap();
+            peer.send(Message::Binary("last".into())).await.unwrap();
+            drop(peer); // replies now fail
+
+            let ws = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+            assert_eq!(WsTransport::new(ws).recv().await.unwrap(), "last");
+        }
+    }
 }
 
 #[cfg(feature = "ws")]
