@@ -102,6 +102,8 @@ struct SessionState<T: Transport> {
 
     outbound: (mpsc::Sender<Frame>, mpsc::Receiver<Frame>),
     outbound_priority: (mpsc::UnboundedSender<Frame>, mpsc::UnboundedReceiver<Frame>),
+    /// Resets and FINs waiting for `n` more `outbound` frames to be sent first.
+    held: VecDeque<(usize, Frame)>,
 
     accept_bi: mpsc::Sender<(SendStream, RecvStream)>,
     accept_uni: mpsc::Sender<RecvStream>,
@@ -141,8 +143,6 @@ impl<T: Transport> SessionState<T> {
         }
 
         let mut closed = self.closed.subscribe();
-        // Resets waiting for `n` more `outbound` frames to be sent first.
-        let mut held_resets = VecDeque::new();
 
         loop {
             tokio::select! {
@@ -164,20 +164,22 @@ impl<T: Transport> SessionState<T> {
                 }
                 frame = self.outbound_priority.1.recv() => {
                     match frame {
-                        // A reset must not overtake data queued before it: the peer would take
-                        // the late data for a new stream. Held, not flushed here, so that
-                        // recv() is still polled between those frames.
-                        Some(frame @ Frame::ResetStream(_)) if !self.outbound.1.is_empty() => {
-                            held_resets.push_back((self.outbound.1.len(), frame));
+                        // The end of a stream must not overtake data queued before it: the peer
+                        // would take the late data for a new stream. Held, not flushed here, so
+                        // that recv() is still polled between those frames.
+                        Some(frame @ (Frame::ResetStream(_) | Frame::Stream(_)))
+                            if !self.outbound.1.is_empty() =>
+                        {
+                            self.held.push_back((self.outbound.1.len(), frame));
                         }
                         Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
                 }
-                // One per turn, so that recv() is polled between resets too.
-                _ = std::future::ready(()), if held_resets.front().is_some_and(|(ahead, _)| *ahead == 0) => {
-                    if let Some((_, reset)) = held_resets.pop_front() {
-                        self.send_frame(reset).await?;
+                // One per turn, so that recv() is polled between held frames too.
+                _ = std::future::ready(()), if self.held.front().is_some_and(|(ahead, _)| *ahead == 0) => {
+                    if let Some((_, frame)) = self.held.pop_front() {
+                        self.send_frame(frame).await?;
                     }
                 }
                 frame = self.outbound.1.recv() => {
@@ -185,7 +187,7 @@ impl<T: Transport> SessionState<T> {
                         Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
-                    for (ahead, _) in &mut held_resets {
+                    for (ahead, _) in &mut self.held {
                         *ahead = ahead.saturating_sub(1);
                     }
                 }
@@ -259,6 +261,9 @@ impl<T: Transport> SessionState<T> {
             if let Ok(frame) = self.outbound.1.try_recv() {
                 self.send_frame(frame).await?;
             }
+        }
+        while let Some((_, frame)) = self.held.pop_front() {
+            self.send_frame(frame).await?;
         }
         for _ in 0..self.outbound_priority.1.len() {
             if let Ok(frame) = self.outbound_priority.1.try_recv() {
@@ -660,6 +665,7 @@ impl Session {
             config: config.clone(),
             outbound: (outbound_tx.clone(), outbound_rx),
             outbound_priority: (outbound_priority_tx.clone(), outbound_priority_rx),
+            held: VecDeque::new(),
             accept_bi: accept_bi_tx,
             accept_uni: accept_uni_tx,
             create_uni: create_uni_rx,
@@ -956,7 +962,7 @@ pub struct SendStream {
     id: StreamId,
 
     outbound: mpsc::Sender<Frame>,                   // STREAM
-    outbound_priority: mpsc::UnboundedSender<Frame>, // RESET_STREAM
+    outbound_priority: mpsc::UnboundedSender<Frame>, // RESET_STREAM, or FIN if `outbound` is full
     inbound_stopped: mpsc::UnboundedReceiver<StopSending>,
 
     offset: u64,
@@ -1179,11 +1185,9 @@ impl generic::SendStream for SendStream {
             fin: true,
         };
 
+        // Not in a new task when the queue is full: the session might end before it gets a slot.
         if let Err(e) = self.outbound.try_send(frame.into()) {
-            let outbound = self.outbound.clone();
-            tokio::spawn(async move {
-                outbound.send(e.into_inner()).await.ok();
-            });
+            self.outbound_priority.send(e.into_inner()).ok();
         }
 
         self.fin = true;
@@ -2180,6 +2184,96 @@ mod tests {
             next_frame(&mut wire).await,
             Frame::ConnectionClose(_)
         ));
+    }
+
+    /// Each send waits for a permit from the test.
+    struct Gated {
+        pipe: Pipe,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Transport for Gated {
+        async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+            self.gate.acquire().await.unwrap().forget();
+            self.pipe.send(data).await
+        }
+
+        async fn recv(&mut self) -> Result<Bytes, Error> {
+            self.pipe.recv().await
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_held_behind_data_is_sent_before_the_close() {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let gated = Gated {
+            pipe: Pipe { inbound, sent },
+            gate: gate.clone(),
+        };
+        let session = Session::connect(gated, Config::new(Version::QMux00, None));
+        next_frame(&mut wire).await; // transport parameters
+        let params = TransportParams {
+            initial_max_data: 1 << 20,
+            initial_max_streams_uni: 1,
+            initial_max_stream_data_uni: 1 << 20,
+            ..Default::default()
+        };
+        deliver(&peer, Frame::TransportParameters(params));
+
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"first").await.unwrap();
+        send.write(b"second").await.unwrap();
+        send.reset(7);
+        // `run()` holds the reset and waits in the send of "first".
+        while session.outbound.capacity() < 7 {
+            tokio::task::yield_now().await;
+        }
+        session.close(7, "bye");
+        gate.add_permits(4);
+
+        for data in ["first", "second"] {
+            assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.data == data));
+        }
+        assert!(matches!(next_frame(&mut wire).await, Frame::ResetStream(_)));
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::ConnectionClose(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_fin_that_finds_the_queue_full_follows_the_data() {
+        for close in [false, true] {
+            let (session, _peer, mut wire) = connect(1 << 20);
+            next_frame(&mut wire).await; // transport parameters
+            let mut send = session.open_uni().await.unwrap();
+
+            // `run()` cannot send any of this before the test waits for a frame.
+            while session.outbound.capacity() > 0 {
+                send.write(b"x").await.unwrap();
+            }
+            send.finish().unwrap();
+            if close {
+                session.close(7, "bye");
+            }
+
+            for _ in 0..session.outbound.max_capacity() {
+                assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if !s.fin));
+            }
+            assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.fin));
+            if close {
+                assert!(matches!(
+                    next_frame(&mut wire).await,
+                    Frame::ConnectionClose(_)
+                ));
+            }
+        }
     }
 
     fn uni(index: u64, data: &'static str, fin: bool) -> Stream {
