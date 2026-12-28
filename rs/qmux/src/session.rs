@@ -578,11 +578,15 @@ impl<T: Transport> SessionState<T> {
 
 impl Session {
     /// Create a client-side session over the given transport.
+    ///
+    /// Needs a Tokio runtime with the time driver enabled (`enable_time` or `enable_all`).
     pub fn connect<T: Transport>(transport: T, config: Config) -> Self {
         Self::new(transport, false, config)
     }
 
     /// Create a server-side session over the given transport.
+    ///
+    /// Needs a Tokio runtime with the time driver enabled (`enable_time` or `enable_all`).
     pub fn accept<T: Transport>(transport: T, config: Config) -> Self {
         Self::new(transport, true, config)
     }
