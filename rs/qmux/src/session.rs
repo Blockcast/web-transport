@@ -47,6 +47,9 @@ pub struct Session {
 /// How long frames already received are still read after a failed send.
 const SEND_FAILED_GRACE: Duration = Duration::from_secs(1);
 
+/// How long a closed session may take to send what is queued and end.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Record why the session ended; the first reason wins. `watch::Sender::send`
 /// would drop it when nothing is waiting on `closed()` yet.
 fn set_closed(closed: &watch::Sender<Option<Error>>, err: Error) {
@@ -710,7 +713,15 @@ impl Session {
     fn new<T: Transport>(transport: T, is_server: bool, config: Config) -> Self {
         let (session, mut backend) = Self::build(transport, is_server, config);
         tokio::spawn(async move {
-            let err = backend.run().await.err().unwrap_or(Error::Closed);
+            let mut closed = backend.closed.subscribe();
+            let err = tokio::select! {
+                result = backend.run() => result.err().unwrap_or(Error::Closed),
+                // `run()` does not see the close while a peer that stopped reading holds up a send.
+                _ = async {
+                    closed.wait_for(|err| err.is_some()).await.ok();
+                    tokio::time::sleep(TEARDOWN_TIMEOUT).await;
+                } => Error::Closed,
+            };
             // Close all credits so blocked claim()/available() calls unblock
             backend.open_bi_credit.close();
             backend.open_uni_credit.close();
@@ -2274,6 +2285,22 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_send_does_not_hold_up_a_closed_session() {
+        let (_peer, inbound) = mpsc::unbounded_channel();
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let gated = Gated {
+            pipe: Pipe { inbound, sent },
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let session = Session::connect(gated, Config::new(Version::QMux00, None));
+        session.close(7, "bye");
+
+        let accept = timeout(TEARDOWN_TIMEOUT * 2, session.accept_uni()).await;
+        assert!(accept.expect("teardown hung").is_err());
+        assert!(wire.recv().await.is_none(), "transport not dropped");
     }
 
     fn uni(index: u64, data: &'static str, fin: bool) -> Stream {
