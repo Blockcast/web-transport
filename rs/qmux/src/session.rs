@@ -1132,10 +1132,12 @@ impl SendStream {
 
             let claimed = self.try_claim_credit(desired);
             if claimed > 0 {
+                // Before the lock: the app's `Buf` may use this session.
+                let data = buf.copy_to_bytes(claimed as usize);
                 let _open = still_open(&self.session_closed)?;
                 let frame = Stream {
                     id: self.id,
-                    data: buf.copy_to_bytes(claimed as usize),
+                    data,
                     fin: false,
                 };
                 permit.send(frame.into());
@@ -2550,6 +2552,41 @@ mod tests {
             }
             assert_eq!(*closer.closed.lock().unwrap(), Some(false), "call {call}");
         }
+    }
+
+    #[test]
+    fn a_buf_may_use_the_session_it_is_written_to() {
+        /// Closes the session when its bytes are taken.
+        struct Closes(Session, &'static [u8]);
+        impl Buf for Closes {
+            fn remaining(&self) -> usize {
+                self.1.len()
+            }
+            fn chunk(&self) -> &[u8] {
+                self.1
+            }
+            fn advance(&mut self, count: usize) {
+                self.0.close(7, "bye");
+                self.1.advance(count);
+            }
+        }
+
+        // On its own thread, so that a deadlock fails the test and does not hang it.
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (session, _peer, mut wire) = connect(1 << 20);
+                next_frame(&mut wire).await; // transport parameters
+                let mut send = session.open_uni().await.unwrap();
+                let written = send.write_buf(&mut Closes(session, b"x")).await;
+                done.send(matches!(written, Err(Error::Closed))).unwrap();
+            });
+        });
+        assert_eq!(result.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 
     #[tokio::test(start_paused = true)]
