@@ -202,9 +202,7 @@ impl<T: Transport> SessionState<T> {
         // Apply peer's stream credit if transport params already received
         if self.params_received {
             if let Some(credit) = &send.stream_credit {
-                credit
-                    .increase_max(self.peer_params.initial_max_stream_data_uni)
-                    .ok();
+                credit.increase_max(self.peer_params.initial_max_stream_data_uni);
             }
         }
         self.send_streams.insert(id, send);
@@ -213,9 +211,7 @@ impl<T: Transport> SessionState<T> {
     fn register_bi(&mut self, id: StreamId, send: SendState, recv: RecvState) {
         if self.params_received {
             if let Some(credit) = &send.stream_credit {
-                credit
-                    .increase_max(self.peer_params.initial_max_stream_data_bidi_remote)
-                    .ok();
+                credit.increase_max(self.peer_params.initial_max_stream_data_bidi_remote);
             }
         }
         self.send_streams.insert(id, send);
@@ -521,20 +517,20 @@ impl<T: Transport> SessionState<T> {
             }
             // Flow control frames
             Frame::MaxData(max) => {
-                self.conn_send_credit.increase_max(max)?;
+                self.conn_send_credit.increase_max(max);
             }
             Frame::MaxStreamData { id, max } => {
                 if let Some(send) = self.send_streams.get(&id) {
                     if let Some(credit) = &send.stream_credit {
-                        credit.increase_max(max)?;
+                        credit.increase_max(max);
                     }
                 }
             }
             Frame::MaxStreamsBidi(max) => {
-                self.open_bi_credit.increase_max(max)?;
+                self.open_bi_credit.increase_max(max);
             }
             Frame::MaxStreamsUni(max) => {
-                self.open_uni_credit.increase_max(max)?;
+                self.open_uni_credit.increase_max(max);
             }
             // Informational frames — peer is telling us they're blocked.
             // We don't need to act on these since we auto-tune windows.
@@ -555,17 +551,13 @@ impl<T: Transport> SessionState<T> {
         self.params_received = true;
 
         // Set connection-level send credit from peer's initial_max_data
-        self.conn_send_credit
-            .increase_max(params.initial_max_data)
-            .ok();
+        self.conn_send_credit.increase_max(params.initial_max_data);
 
         // Set stream count limits from peer's params
         self.open_bi_credit
-            .increase_max(params.initial_max_streams_bidi)
-            .ok();
+            .increase_max(params.initial_max_streams_bidi);
         self.open_uni_credit
-            .increase_max(params.initial_max_streams_uni)
-            .ok();
+            .increase_max(params.initial_max_streams_uni);
 
         // Update per-stream send credits for already-opened streams
         for (id, send) in &self.send_streams {
@@ -582,7 +574,7 @@ impl<T: Transport> SessionState<T> {
                     }
                     StreamDir::Uni => params.initial_max_stream_data_uni,
                 };
-                credit.increase_max(initial).ok();
+                credit.increase_max(initial);
             }
         }
 
@@ -1276,21 +1268,21 @@ struct StreamSlot {
 
 impl Drop for StreamSlot {
     fn drop(&mut self) {
-        if let Some(new_max) = self.credit.consume(1) {
+        self.credit.consume(1, |max| {
             let frame = match self.dir {
-                StreamDir::Bi => Frame::MaxStreamsBidi(new_max),
-                StreamDir::Uni => Frame::MaxStreamsUni(new_max),
+                StreamDir::Bi => Frame::MaxStreamsBidi(max),
+                StreamDir::Uni => Frame::MaxStreamsUni(max),
             };
             self.outbound_priority.send(frame).ok();
-        }
+        });
     }
 }
 
 /// Give the connection window back for data nobody will read.
 fn discard(conn: &Credit, outbound: &mpsc::UnboundedSender<Frame>, len: u64) {
-    if let Some(max) = conn.consume(len) {
+    conn.consume(len, |max| {
         outbound.send(Frame::MaxData(max)).ok();
-    }
+    });
 }
 
 /// The receive half of a multiplexed stream.
@@ -1357,19 +1349,15 @@ impl RecvStream {
         }
 
         // Per-stream window update
-        if let Some(new_max) = self.recv_credit.consume(len) {
-            let frame = Frame::MaxStreamData {
-                id: self.id,
-                max: new_max,
-            };
+        self.recv_credit.consume(len, |max| {
+            let frame = Frame::MaxStreamData { id: self.id, max };
             self.outbound_priority.send(frame).ok();
-        }
+        });
 
         // Connection-level window update
-        if let Some(new_max) = self.conn_recv_credit.consume(len) {
-            let frame = Frame::MaxData(new_max);
-            self.outbound_priority.send(frame).ok();
-        }
+        self.conn_recv_credit.consume(len, |max| {
+            self.outbound_priority.send(Frame::MaxData(max)).ok();
+        });
     }
 }
 
@@ -1787,7 +1775,7 @@ mod tests {
         assert_eq!(stream.outbound.capacity(), 1);
 
         // One frame per `write`.
-        stream_credit.increase_max(u64::MAX >> 2).unwrap();
+        stream_credit.increase_max(u64::MAX >> 2);
         let written = timeout(wait, stream.write(&data))
             .await
             .expect("one frame fits");
@@ -1814,6 +1802,24 @@ mod tests {
     fn deliver(peer: &mpsc::UnboundedSender<Bytes>, frame: impl Into<Frame>) {
         let frame: Frame = frame.into();
         peer.send(frame.encode(Version::QMux00).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lower_limit_is_ignored() {
+        let (session, peer, _wire) = connect(1 << 20);
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"x").await.unwrap();
+        let (id, max) = (send.id, 1);
+        deliver(&peer, Frame::MaxData(max));
+        deliver(&peer, Frame::MaxStreamData { id, max });
+        deliver(&peer, Frame::MaxStreamsUni(max));
+        deliver(&peer, Frame::MaxStreamsBidi(0));
+
+        deliver(&peer, uni(0, "still open", true));
+        let mut recv = session.accept_uni().await.unwrap();
+        assert_eq!(recv.read_chunk(99).await.unwrap().unwrap(), "still open");
+        let write = timeout(Duration::from_secs(1), send.write(b"x")).await;
+        assert_eq!(write.expect("write hung").unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1861,7 +1867,7 @@ mod tests {
         let mut config = Config::new(Version::QMux00, None);
         config.max_data = 8;
         let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
-        backend.open_bi_credit.increase_max(1).unwrap();
+        backend.open_bi_credit.increase_max(1);
 
         let (_send, mut recv) = session.open_bi().await.unwrap();
         recv.stop(7);
@@ -1910,15 +1916,11 @@ mod tests {
         let (sent, mut wire) = mpsc::unbounded_channel();
         let config = Config::new(Version::QMux00, None);
         let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
-        backend.open_uni_credit.increase_max(1).unwrap();
-        backend.conn_send_credit.increase_max(4).unwrap();
+        backend.open_uni_credit.increase_max(1);
+        backend.conn_send_credit.increase_max(4);
 
         let mut send = session.open_uni().await.unwrap();
-        send.stream_credit
-            .as_ref()
-            .unwrap()
-            .increase_max(4)
-            .unwrap();
+        send.stream_credit.as_ref().unwrap().increase_max(4);
         send.write(b"data").await.unwrap();
 
         let stop = StopSending {
@@ -1966,8 +1968,8 @@ mod tests {
         assert!(timeout(wait, &mut starved).await.is_err());
         assert_eq!(session.create_uni.capacity(), 8);
 
-        session.open_uni_credit.increase_max(100).unwrap();
-        session.open_bi_credit.increase_max(100).unwrap();
+        session.open_uni_credit.increase_max(100);
+        session.open_bi_credit.increase_max(100);
 
         // Credit wakes the waiting open, which takes one of the 8 uni slots.
         let woken = timeout(wait, &mut starved).await.unwrap().unwrap();
@@ -2360,7 +2362,7 @@ mod tests {
         let mut config = Config::new(Version::QMux00, None);
         config.max_data = 8;
         let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
-        backend.open_bi_credit.increase_max(1).unwrap();
+        backend.open_bi_credit.increase_max(1);
         let max_data = |backend: &mut SessionState<Pipe>| loop {
             match backend.outbound_priority.1.try_recv().expect("no MAX_DATA") {
                 Frame::MaxData(max) => break max,
