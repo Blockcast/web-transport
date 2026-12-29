@@ -65,6 +65,18 @@ fn set_closed(closed: &watch::Sender<Option<Error>>, err: Error) {
     });
 }
 
+/// Fails once the session is closed. Otherwise a `close()` waits until the guard is dropped: a stream
+/// or frame queued after it might be lost.
+fn still_open(
+    closed: &watch::Sender<Option<Error>>,
+) -> Result<watch::Ref<'_, Option<Error>>, Error> {
+    let closed = closed.borrow();
+    if closed.is_some() {
+        return Err(Error::Closed);
+    }
+    Ok(closed)
+}
+
 /// Which of the peer's stream indices have been used.
 ///
 /// Stays within the stream limit, because an unused index gives no credit back.
@@ -271,11 +283,13 @@ impl<T: Transport> SessionState<T> {
         Ok(())
     }
 
-    /// End every call of the app that waits, and queue nothing more. `closed` is set, so no write
-    /// or FIN succeeds any more.
+    /// End every call of the app that waits, and queue nothing more. `closed` is set, so no open,
+    /// write or FIN succeeds any more.
     fn release_app(&mut self) {
         self.outbound_priority.1.close();
         self.outbound.1.close();
+        self.create_uni.close();
+        self.create_bi.close();
 
         self.register_pending();
         self.open_bi_credit.close();
@@ -760,37 +774,19 @@ impl Session {
             set_closed(&backend.closed, err);
             backend.release_app();
 
-            // Streams run() never registered have waiting writers too. Drain them last:
-            // recv() waits for every reserved send, and its caller may never poll it.
-            let (mut create_uni, mut create_bi, mut transport) = {
+            let mut transport = {
                 let backend = backend; // drops every other field here
-                (backend.create_uni, backend.create_bi, backend.transport)
+                backend.transport
             };
-            create_uni.close();
-            create_bi.close();
-            tokio::join!(
-                async {
-                    while let Some((_, send)) = create_uni.recv().await {
-                        send.close_credit();
-                    }
-                },
-                async {
-                    while let Some((_, send, _)) = create_bi.recv().await {
-                        send.close_credit();
-                    }
-                },
-                // Dropping a TCP socket with unread data resets the connection, and the peer can
-                // lose what it has not read, so discard until it closes too. A window update after
-                // the drop does the same, so silence is no reason to stop.
-                async move {
-                    let shutdown = async {
-                        if graceful && transport.close().await.is_ok() {
-                            while transport.recv().await.is_ok() {}
-                        }
-                    };
-                    timeout(TEARDOWN_LIMIT, shutdown).await.ok();
-                },
-            );
+            // Dropping a TCP socket with unread data resets the connection, and the peer can lose
+            // what it has not read, so discard until it closes too. A window update after the drop
+            // does the same, so silence is no reason to stop.
+            let shutdown = async {
+                if graceful && transport.close().await.is_ok() {
+                    while transport.recv().await.is_ok() {}
+                }
+            };
+            timeout(TEARDOWN_LIMIT, shutdown).await.ok();
         });
 
         session
@@ -842,6 +838,7 @@ impl generic::Session for Session {
     async fn open_uni(&self) -> Result<Self::SendStream, Self::Error> {
         // Waits for the peer's MAX_STREAMS. No await from here until the stream is queued.
         let (index, permit) = reserve_stream(&self.open_uni_credit, &self.create_uni).await?;
+        let _open = still_open(&self.closed)?;
         let id = StreamId::new(index, StreamDir::Uni, self.is_server);
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -883,6 +880,7 @@ impl generic::Session for Session {
     async fn open_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Self::Error> {
         // Waits for the peer's MAX_STREAMS. No await from here until the stream is queued.
         let (index, permit) = reserve_stream(&self.open_bi_credit, &self.create_bi).await?;
+        let _open = still_open(&self.closed)?;
         let id = StreamId::new(index, StreamDir::Bi, self.is_server);
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1011,8 +1009,6 @@ pub struct SendStream {
     outbound: mpsc::Sender<Frame>,                   // STREAM
     outbound_priority: mpsc::UnboundedSender<Frame>, // RESET_STREAM, or FIN if `outbound` is full
     inbound_stopped: mpsc::UnboundedReceiver<StopSending>,
-    /// Borrowed while data or a FIN is queued, which holds up a `close()`: what is queued after it
-    /// might never be sent.
     session_closed: watch::Sender<Option<Error>>,
 
     offset: u64,
@@ -1136,11 +1132,7 @@ impl SendStream {
 
             let claimed = self.try_claim_credit(desired);
             if claimed > 0 {
-                let closed = self.session_closed.borrow();
-                if closed.is_some() {
-                    self.release_credit(claimed);
-                    return Err(Error::Closed);
-                }
+                let _open = still_open(&self.session_closed)?;
                 let frame = Stream {
                     id: self.id,
                     data: buf.copy_to_bytes(claimed as usize),
@@ -1220,7 +1212,10 @@ impl generic::SendStream for SendStream {
             final_size: self.offset,
         };
 
-        self.outbound_priority.send(frame.into()).ok();
+        // After a close it would only make the peer drop data that it has not read.
+        if let Ok(_open) = still_open(&self.session_closed) {
+            self.outbound_priority.send(frame.into()).ok();
+        }
         self.closed = Some(Error::StreamReset(code));
     }
 
@@ -1240,10 +1235,7 @@ impl generic::SendStream for SendStream {
             fin: true,
         };
 
-        let closed = self.session_closed.borrow();
-        if closed.is_some() {
-            return Err(Error::Closed);
-        }
+        let _open = still_open(&self.session_closed)?;
         // Not in a new task when the queue is full: the session might end before it gets a slot.
         if let Err(e) = self.outbound.try_send(frame.into()) {
             let queued = self.outbound_priority.send(e.into_inner());
@@ -2262,9 +2254,9 @@ mod tests {
         let mut send = session.open_uni().await.unwrap();
         next_frame(&mut wire).await; // transport parameters
 
+        send.reset(7);
         session.close(1, "first");
         session.close(2, "second");
-        send.reset(7);
 
         assert!(matches!(next_frame(&mut wire).await, Frame::ResetStream(_)));
         assert!(
@@ -2462,39 +2454,102 @@ mod tests {
         assert!(matches!(send.finish(), Err(Error::Closed)));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn a_close_waits_for_a_write_that_has_begun() {
-        /// Another thread closes the session while the bytes are taken.
-        struct Closing(Bytes, Session);
-        impl Buf for Closing {
-            fn remaining(&self) -> usize {
-                self.0.remaining()
-            }
-            fn chunk(&self) -> &[u8] {
-                self.0.chunk()
-            }
-            fn advance(&mut self, cnt: usize) {
-                self.0.advance(cnt)
-            }
-            fn copy_to_bytes(&mut self, len: usize) -> Bytes {
-                let session = self.1.clone();
-                std::thread::spawn(move || session.close(7, "bye"));
-                std::thread::sleep(Duration::from_millis(200));
-                self.0.copy_to_bytes(len)
-            }
-        }
-
+    #[tokio::test]
+    async fn open_fails_on_a_closed_session() {
         let (session, _peer, mut wire) = connect(1 << 20);
         next_frame(&mut wire).await; // transport parameters
-        let mut send = session.open_uni().await.unwrap();
-        let mut buf = Closing(Bytes::from_static(b"last"), session);
-        assert_eq!(send.write_buf(&mut buf).await.unwrap(), 4);
+        session.open_uni().await.unwrap(); // the peer's limits are here
+        session.close(7, "bye");
+        assert!(matches!(session.open_uni().await, Err(Error::Closed)));
+        assert!(matches!(session.open_bi().await, Err(Error::Closed)));
+    }
 
-        assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.data == "last"));
+    #[tokio::test]
+    async fn a_stream_that_ends_after_the_close_takes_no_data_back() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut streams = Vec::new();
+        for data in ["reset", "dropped", "not finished"] {
+            let mut send = session.open_uni().await.unwrap();
+            send.write(data.as_bytes()).await.unwrap();
+            streams.push(send);
+        }
+        session.close(7, "bye");
+        streams[0].reset(7);
+        assert!(streams[2].finish().is_err());
+        drop(streams);
+
+        for data in ["reset", "dropped", "not finished"] {
+            assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.data == data));
+        }
+        // No RESET_STREAM before it: the peer would drop what it has not read.
         assert!(matches!(
             next_frame(&mut wire).await,
             Frame::ConnectionClose(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_close_waits_for_what_is_being_queued() {
+        /// Woken when something is queued. Then another thread tries to close the session.
+        struct Closer {
+            session: Session,
+            closed: Mutex<Option<bool>>,
+        }
+        impl std::task::Wake for Closer {
+            fn wake(self: Arc<Self>) {
+                let session = self.session.clone();
+                let close = std::thread::spawn(move || session.close(7, "bye"));
+                std::thread::sleep(Duration::from_millis(50));
+                *self.closed.lock().unwrap() = Some(close.is_finished());
+            }
+        }
+
+        for call in 0..6 {
+            let (_peer, inbound) = mpsc::unbounded_channel();
+            let (sent, _wire) = mpsc::unbounded_channel();
+            let config = Config::new(Version::WebTransport, None); // no credit to wait for
+            let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
+            let mut send = session.open_uni().await.unwrap();
+            backend.register_pending();
+
+            let closer = Arc::new(Closer {
+                session: session.clone(),
+                closed: Mutex::default(),
+            });
+            let waker = closer.clone().into();
+            let mut cx = std::task::Context::from_waker(&waker);
+            match call {
+                0 => {
+                    assert!(backend.create_uni.poll_recv(&mut cx).is_pending());
+                    session.open_uni().await.unwrap();
+                }
+                1 => {
+                    assert!(backend.create_bi.poll_recv(&mut cx).is_pending());
+                    session.open_bi().await.unwrap();
+                }
+                2 => {
+                    assert!(backend.outbound.1.poll_recv(&mut cx).is_pending());
+                    send.write(b"x").await.unwrap();
+                }
+                3 => {
+                    assert!(backend.outbound.1.poll_recv(&mut cx).is_pending());
+                    send.finish().unwrap();
+                }
+                4 => {
+                    while session.outbound.capacity() > 0 {
+                        send.write(b"x").await.unwrap();
+                    }
+                    assert!(backend.outbound_priority.1.poll_recv(&mut cx).is_pending());
+                    send.finish().unwrap();
+                }
+                _ => {
+                    assert!(backend.outbound_priority.1.poll_recv(&mut cx).is_pending());
+                    send.reset(7);
+                }
+            }
+            assert_eq!(*closer.closed.lock().unwrap(), Some(false), "call {call}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2659,6 +2714,30 @@ mod tests {
         }
         assert_eq!(frames.len(), 9); // the transport parameters came first
         assert!(matches!(frames[8], Frame::ConnectionClose(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_ends_an_open_that_waits_behind_unpolled_ones() {
+        let (session, _peer, _wire, _closed) = slow_session();
+        for limit in 0..7 {
+            let frame = Frame::DataBlocked(limit);
+            session.outbound_priority.send(frame).unwrap();
+        }
+        // As by opens that are never polled again.
+        let _uni = session.create_uni.reserve_many(8).await.unwrap();
+        let _bi = session.create_bi.reserve_many(8).await.unwrap();
+
+        let opens = async {
+            tokio::join!(
+                async { assert!(session.open_uni().await.is_err()) },
+                async { assert!(session.open_bi().await.is_err()) },
+                async { session.close(7, "bye") },
+            )
+        };
+        // Within one send, not all of them.
+        timeout(TEARDOWN_TIMEOUT * 2, opens)
+            .await
+            .expect("an open waits for the peer");
     }
 
     #[tokio::test(start_paused = true)]
