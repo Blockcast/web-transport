@@ -9,6 +9,9 @@ use crate::Error;
 /// For TCP/TLS byte streams, the transport handles frame delimiting.
 pub trait Transport: Send + 'static {
     /// Send a message.
+    ///
+    /// Need not be cancel-safe: once it has dropped an unfinished `send`, the session only drops the
+    /// transport.
     fn send(&mut self, data: Bytes) -> impl std::future::Future<Output = Result<(), Error>> + Send;
 
     /// Receive the next complete message. Must be cancel-safe.
@@ -172,6 +175,30 @@ mod stream_transport {
             let mut wire = Vec::new();
             peer.read_to_end(&mut wire).await.expect("connection reset");
             assert!(wire.ends_with(b"bye"));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn nothing_follows_a_frame_that_was_cut_off() {
+            use web_transport_trait::{SendStream, Session};
+
+            let (near, mut far) = tokio::io::duplex(1024);
+            let config = crate::Config::new(crate::Version::QMux00, None);
+            let session = crate::Session::accept(StreamTransport::new(near), config.clone());
+            let params = crate::Frame::TransportParameters(config.to_transport_params());
+            far.write_all(&params.encode(config.version).unwrap())
+                .await
+                .unwrap();
+
+            let mut send = session.open_uni().await.unwrap();
+            send.write(&[7; MAX_FRAME_PAYLOAD]).await.unwrap();
+            session.close(7, "bye");
+            // The peer reads nothing until the session has given up.
+            assert!(session.accept_uni().await.is_err());
+
+            let mut wire = Vec::new();
+            far.read_to_end(&mut wire).await.unwrap();
+            assert_eq!(wire.len(), 1024);
+            assert_eq!(wire[1023], 7);
         }
     }
 }

@@ -12,7 +12,8 @@ use crate::{
     TransportParams, Version, MAX_FRAME_PAYLOAD,
 };
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
+use tokio::time::timeout;
 use web_transport_proto::VarInt;
 use web_transport_trait as generic;
 
@@ -47,8 +48,11 @@ pub struct Session {
 /// How long frames already received are still read after a failed send.
 const SEND_FAILED_GRACE: Duration = Duration::from_secs(1);
 
-/// How long a closed session may take to send what is queued, and then to wait for the peer.
+/// How long a closed session waits for one send: a peer may be slow, but not stuck.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long all queued frames may take, and then the peer to read them and close too.
+const TEARDOWN_LIMIT: Duration = Duration::from_secs(60);
 
 /// Record why the session ended; the first reason wins. `watch::Sender::send`
 /// would drop it when nothing is waiting on `closed()` yet.
@@ -118,6 +122,8 @@ struct SessionState<T: Transport> {
     recv_streams: HashMap<StreamId, RecvState>,
 
     closed: watch::Sender<Option<Error>>,
+    /// Notified after every send.
+    sent: Arc<Notify>,
     /// The transport refused a frame: send no more.
     send_failed: bool,
 
@@ -254,6 +260,7 @@ impl<T: Transport> SessionState<T> {
                 set_closed(&closed, err);
             });
         }
+        self.sent.notify_one();
         Ok(())
     }
 
@@ -670,6 +677,7 @@ impl Session {
             send_streams: HashMap::new(),
             recv_streams: HashMap::new(),
             closed: closed.clone(),
+            sent: Arc::default(),
             send_failed: false,
             conn_send_credit: conn_send_credit.clone(),
             conn_recv_credit: conn_recv_credit.clone(),
@@ -707,12 +715,16 @@ impl Session {
         let (session, mut backend) = Self::build(transport, is_server, config);
         tokio::spawn(async move {
             let mut closed = backend.closed.subscribe();
+            let sent = backend.sent.clone();
             let err = tokio::select! {
                 result = backend.run() => result.err().unwrap_or(Error::Closed),
                 // `run()` does not see the close while a peer that stopped reading holds up a send.
                 _ = async {
                     closed.wait_for(|err| err.is_some()).await.ok();
-                    tokio::time::sleep(TEARDOWN_TIMEOUT).await;
+                    let sending = async {
+                        while timeout(TEARDOWN_TIMEOUT, sent.notified()).await.is_ok() {}
+                    };
+                    timeout(TEARDOWN_LIMIT, sending).await.ok();
                 } => Error::Closed,
             };
             // Close all credits so blocked claim()/available() calls unblock
@@ -723,6 +735,7 @@ impl Session {
             for send in backend.send_streams.values() {
                 send.close_credit();
             }
+            // Otherwise the last send may have been cut off inside a frame, and nothing can follow that.
             let graceful = matches!(err, Error::ConnectionClosed { .. });
             set_closed(&backend.closed, err);
 
@@ -746,14 +759,15 @@ impl Session {
                     }
                 },
                 // Dropping a TCP socket with unread data resets the connection, and the peer can
-                // lose what it has not read, so discard until it closes too.
+                // lose what it has not read, so discard until it closes too. A window update after
+                // the drop does the same, so silence is no reason to stop.
                 async move {
                     let shutdown = async {
                         if graceful && transport.close().await.is_ok() {
                             while transport.recv().await.is_ok() {}
                         }
                     };
-                    tokio::time::timeout(TEARDOWN_TIMEOUT, shutdown).await.ok();
+                    timeout(TEARDOWN_LIMIT, shutdown).await.ok();
                 },
             );
         });
@@ -2221,8 +2235,10 @@ mod tests {
         assert!(
             matches!(next_frame(&mut wire).await, Frame::ConnectionClose(c) if c.reason == "first")
         );
-        // The peer does not close, so the transport is dropped after `TEARDOWN_TIMEOUT`.
-        let end = timeout(TEARDOWN_TIMEOUT * 2, wire.recv()).await;
+        // The peer does not close. It may still be reading, so the transport stays for `TEARDOWN_LIMIT`.
+        let early = timeout(TEARDOWN_LIMIT / 2, wire.recv()).await;
+        assert!(early.is_err(), "transport dropped early");
+        let end = timeout(TEARDOWN_LIMIT, wire.recv()).await;
         assert!(end.expect("transport not dropped").is_none());
     }
 
@@ -2394,6 +2410,75 @@ mod tests {
         let accept = timeout(TEARDOWN_TIMEOUT * 2, session.accept_uni()).await;
         assert!(accept.expect("teardown hung").is_err());
         assert!(wire.recv().await.is_none(), "transport not dropped");
+    }
+
+    /// Each send takes 4 s, which is slow but not stuck.
+    struct Slow {
+        pipe: Pipe,
+        closes: mpsc::UnboundedSender<()>,
+    }
+
+    impl Transport for Slow {
+        async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            self.pipe.send(data).await
+        }
+
+        async fn recv(&mut self) -> Result<Bytes, Error> {
+            self.pipe.recv().await
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            self.closes.send(()).ok();
+            Ok(())
+        }
+    }
+
+    fn slow_session() -> (
+        Session,
+        mpsc::UnboundedSender<Bytes>,
+        mpsc::UnboundedReceiver<Bytes>,
+        mpsc::UnboundedReceiver<()>,
+    ) {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, wire) = mpsc::unbounded_channel();
+        let (closes, closed) = mpsc::unbounded_channel();
+        let pipe = Pipe { inbound, sent };
+        let session = Session::connect(Slow { pipe, closes }, Config::new(Version::QMux00, None));
+        (session, peer, wire, closed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_gets_everything_and_then_the_close() {
+        let (session, _peer, mut wire, mut closed) = slow_session();
+        for limit in 0..8 {
+            let frame = Frame::DataBlocked(limit);
+            session.outbound.send(frame).await.unwrap();
+        }
+        session.close(7, "bye");
+
+        let mut frames = Vec::new();
+        while let Some(data) = wire.recv().await {
+            frames.push(Frame::decode(data, Version::QMux00).unwrap().unwrap());
+        }
+        assert_eq!(frames.len(), 10); // the transport parameters came first
+        assert!(matches!(&frames[9], Frame::ConnectionClose(c) if c.reason == "bye"));
+        assert!(closed.recv().await.is_some(), "transport not closed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_cannot_postpone_the_end_for_good() {
+        let (session, _peer, _wire, mut closed) = slow_session();
+        for limit in 0..100 {
+            let frame = Frame::DataBlocked(limit);
+            session.outbound_priority.send(frame).unwrap();
+        }
+        session.close(7, "bye");
+
+        let accept = timeout(TEARDOWN_LIMIT + TEARDOWN_TIMEOUT, session.accept_uni()).await;
+        assert!(accept.expect("teardown hung").is_err());
+        // The last send was cut off, so nothing may follow it.
+        assert!(closed.recv().await.is_none());
     }
 
     fn uni(index: u64, data: &'static str, fin: bool) -> Stream {
