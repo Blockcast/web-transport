@@ -2447,6 +2447,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await; // the first send waits
 
         tokio::time::advance(TEARDOWN_TIMEOUT * 2).await;
+        tokio::time::sleep(Duration::from_millis(1)).await; // the timers are over, the send is not
         gate.add_permits(2);
         next_frame(&mut wire).await; // transport parameters
         assert!(matches!(
