@@ -739,14 +739,18 @@ impl Session {
             let mut closed = backend.closed.subscribe();
             let sent = backend.sent.clone();
             let err = tokio::select! {
-                // First: after the process stood still, the time is over although the peer was reading.
-                biased;
                 result = backend.run() => result.err().unwrap_or(Error::Closed),
                 // `run()` does not see the close while a peer that stopped reading holds up a send.
                 _ = async {
                     closed.wait_for(|err| err.is_some()).await.ok();
+                    // Second by second: when the process stood still, a timer is over before the
+                    // socket reports that the peer has read.
                     let sending = async {
-                        while timeout(TEARDOWN_TIMEOUT, sent.notified()).await.is_ok() {}
+                        let mut idle = 0;
+                        while idle < TEARDOWN_TIMEOUT.as_secs() {
+                            let send = timeout(Duration::from_secs(1), sent.notified()).await;
+                            idle = if send.is_ok() { 0 } else { idle + 1 };
+                        }
                     };
                     timeout(TEARDOWN_LIMIT, sending).await.ok();
                 } => Error::Closed,
@@ -2429,7 +2433,29 @@ mod tests {
         assert!(wire.recv().await.is_none(), "transport not dropped");
     }
 
-    /// Each send ends just when the time for it is over, as after a standstill of the process.
+    #[tokio::test(start_paused = true)]
+    async fn a_standstill_of_the_process_does_not_cut_off_the_close() {
+        let (_peer, inbound) = mpsc::unbounded_channel();
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let gated = Gated {
+            pipe: Pipe { inbound, sent },
+            gate: gate.clone(),
+        };
+        let session = Session::connect(gated, Config::new(Version::QMux00, None));
+        session.close(7, "bye");
+        tokio::time::sleep(Duration::from_millis(1)).await; // the first send waits
+
+        tokio::time::advance(TEARDOWN_TIMEOUT * 2).await;
+        gate.add_permits(2);
+        next_frame(&mut wire).await; // transport parameters
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::ConnectionClose(_)
+        ));
+    }
+
+    /// Each send takes 4 s, which is slow but not stuck.
     struct Slow {
         pipe: Pipe,
         closes: mpsc::UnboundedSender<()>,
@@ -2437,7 +2463,7 @@ mod tests {
 
     impl Transport for Slow {
         async fn send(&mut self, data: Bytes) -> Result<(), Error> {
-            tokio::time::sleep(TEARDOWN_TIMEOUT).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
             self.pipe.send(data).await
         }
 
