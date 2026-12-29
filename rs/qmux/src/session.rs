@@ -158,6 +158,7 @@ impl<T: Transport> SessionState<T> {
                 biased;
                 // First, so that no run of frames, either way, can postpone teardown.
                 _ = async { closed.wait_for(|err| err.is_some()).await.ok(); } => {
+                    self.release_app();
                     self.flush().await?;
                     let err = closed.borrow().clone().unwrap_or(Error::Closed);
                     if let Error::ConnectionClosed { code, reason } = err.clone() {
@@ -270,23 +271,38 @@ impl<T: Transport> SessionState<T> {
         Ok(())
     }
 
-    /// Send what was queued when the session closed, and nothing queued later, so that teardown is
-    /// not postponed.
+    /// End every call of the app that waits, and queue nothing more: a write that succeeds now would
+    /// never be sent.
+    fn release_app(&mut self) {
+        // The data last: a FIN in the priority queue then has all its data queued.
+        self.outbound_priority.1.close();
+        self.outbound.1.close();
+
+        self.register_pending();
+        self.open_bi_credit.close();
+        self.open_uni_credit.close();
+        self.conn_send_credit.close();
+        self.conn_recv_credit.close();
+        for send in self.send_streams.values_mut() {
+            send.close_credit();
+            send.inbound_stopped = mpsc::unbounded_channel().0;
+        }
+        // The app still gets what has arrived, and then an error.
+        self.recv_streams.clear();
+        self.accept_bi = mpsc::channel(1).0;
+        self.accept_uni = mpsc::channel(1).0;
+    }
+
+    /// Send what was queued when the session closed.
     async fn flush(&mut self) -> Result<(), Error> {
-        // Counted before the data: a FIN counted here has all its data counted below.
-        let priority = self.outbound_priority.1.len();
-        for _ in 0..self.outbound.1.len() {
-            if let Ok(frame) = self.outbound.1.try_recv() {
-                self.send_frame(frame).await?;
-            }
+        while let Ok(frame) = self.outbound.1.try_recv() {
+            self.send_frame(frame).await?;
         }
         while let Some((_, frame)) = self.held.pop_front() {
             self.send_frame(frame).await?;
         }
-        for _ in 0..priority {
-            if let Ok(frame) = self.outbound_priority.1.try_recv() {
-                self.send_frame(frame).await?;
-            }
+        while let Ok(frame) = self.outbound_priority.1.try_recv() {
+            self.send_frame(frame).await?;
         }
         Ok(())
     }
@@ -735,17 +751,10 @@ impl Session {
                     timeout(TEARDOWN_LIMIT, sending).await.ok();
                 } => Error::Closed,
             };
-            // Close all credits so blocked claim()/available() calls unblock
-            backend.open_bi_credit.close();
-            backend.open_uni_credit.close();
-            backend.conn_send_credit.close();
-            backend.conn_recv_credit.close();
-            for send in backend.send_streams.values() {
-                send.close_credit();
-            }
             // Otherwise the last send may have been cut off inside a frame, and nothing can follow that.
             let graceful = matches!(err, Error::ConnectionClosed { .. });
             set_closed(&backend.closed, err);
+            backend.release_app();
 
             // Streams run() never registered have waiting writers too. Drain them last:
             // recv() waits for every reserved send, and its caller may never poll it.
@@ -2199,14 +2208,12 @@ mod tests {
         let session = Session::connect(flood, Config::new(Version::QMux00, None));
         // Before `run()` has started.
         session.close(7, "bye");
-        assert!(session.accept_uni().await.is_err()); // teardown is done
-
-        assert_eq!(left.load(std::sync::atomic::Ordering::SeqCst), 100);
         next_frame(&mut wire).await; // transport parameters
         assert!(matches!(
             next_frame(&mut wire).await,
             Frame::ConnectionClose(_)
         ));
+        assert_eq!(left.load(std::sync::atomic::Ordering::SeqCst), 100);
     }
 
     #[tokio::test]
@@ -2358,7 +2365,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fin_is_not_sent_without_the_data_before_it() {
+    async fn every_write_that_succeeds_is_sent_before_the_close() {
         let (peer, inbound) = mpsc::unbounded_channel();
         let (sent, mut wire) = mpsc::unbounded_channel();
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
@@ -2376,32 +2383,34 @@ mod tests {
         deliver(&peer, Frame::TransportParameters(params));
 
         let mut send = session.open_uni().await.unwrap();
+        let writer = tokio::spawn(async move {
+            let mut written = 0;
+            while let Ok(size) = send.write(b"x").await {
+                written += size;
+            }
+            send.finish().ok();
+            written
+        });
         while session.outbound.capacity() > 0 {
-            send.write(b"x").await.unwrap();
             tokio::task::yield_now().await;
         }
         session.close(7, "bye");
-        // These take the slots that the teardown frees, and it sends only what it found queued.
-        let late = tokio::spawn(async move {
-            for _ in 0..4 {
-                send.write(b"x").await.unwrap();
-            }
-            send.finish().unwrap();
-        });
-        while !late.is_finished() {
-            gate.add_permits(1);
-            tokio::task::yield_now().await;
-        }
-        late.await.unwrap();
-        gate.add_permits(100);
 
+        let mut sent = 0;
         loop {
+            // One by one, so that the writer sees each slot that the teardown frees.
+            gate.add_permits(1);
             match next_frame(&mut wire).await {
-                Frame::Stream(stream) => assert!(!stream.fin, "the end, but not all the data"),
+                Frame::Stream(stream) => {
+                    assert!(!stream.fin, "the end, but not all the data");
+                    sent += stream.data.len();
+                    assert!(sent < 100, "the writer goes on");
+                }
                 Frame::ConnectionClose(_) => break,
                 _ => {}
             }
         }
+        assert_eq!(writer.await.unwrap(), sent);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2486,10 +2495,49 @@ mod tests {
         }
         session.close(7, "bye");
 
-        let accept = timeout(TEARDOWN_LIMIT + TEARDOWN_TIMEOUT, session.accept_uni()).await;
-        assert!(accept.expect("teardown hung").is_err());
+        let end = timeout(TEARDOWN_LIMIT + TEARDOWN_TIMEOUT, closed.recv()).await;
         // The last send was cut off, so nothing may follow it.
-        assert!(closed.recv().await.is_none());
+        assert!(end.expect("teardown hung").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_session_ends_the_calls_of_the_app_before_a_slow_peer_has_read_all() {
+        let (session, peer, _wire, _closed) = slow_session();
+        deliver(&peer, uni(0, "", false));
+        deliver(
+            &peer,
+            Frame::TransportParameters(TransportParams {
+                initial_max_streams_uni: 2,
+                initial_max_stream_data_uni: 1, // but no connection credit
+                ..Default::default()
+            }),
+        );
+        let mut recv = session.accept_uni().await.unwrap();
+        let mut starved = session.open_uni().await.unwrap();
+        for limit in 0..7 {
+            let frame = Frame::DataBlocked(limit);
+            session.outbound.send(frame).await.unwrap();
+        }
+        // One stream that `run()` has registered, and one that it has not seen.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut idle = session.open_uni().await.unwrap();
+
+        let calls = async {
+            tokio::join!(
+                async { assert!(session.accept_uni().await.is_err()) },
+                async { assert!(session.accept_bi().await.is_err()) },
+                async { assert!(session.open_uni().await.is_err()) },
+                async { assert!(session.open_bi().await.is_err()) },
+                async { assert!(recv.read_chunk(1).await.is_err()) },
+                async { assert!(starved.write(b"x").await.is_err()) },
+                async { assert!(generic::SendStream::closed(&mut idle).await.is_err()) },
+                async { session.close(7, "bye") },
+            )
+        };
+        // Within one send, not all of them.
+        timeout(TEARDOWN_TIMEOUT * 2, calls)
+            .await
+            .expect("a call waits for the peer");
     }
 
     #[tokio::test]
