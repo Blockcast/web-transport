@@ -98,7 +98,6 @@ export default class Session implements WebTransport {
 	#ws: WebSocket;
 	#isServer = false;
 	#closed?: Error;
-	#closeReason?: Error;
 
 	#sendStreams = new Map<bigint, SendStream>();
 	#recvStreams = new Map<bigint, ReadableStreamDefaultController<Uint8Array>>();
@@ -272,7 +271,7 @@ export default class Session implements WebTransport {
 	}
 
 	#handleMessage(event: MessageEvent) {
-		if (!(event.data instanceof ArrayBuffer)) return;
+		if (this.#closed || !(event.data instanceof ArrayBuffer)) return;
 
 		const data = new Uint8Array(event.data);
 		try {
@@ -308,8 +307,10 @@ export default class Session implements WebTransport {
 		} else if (frame.type === "stop_sending") {
 			this.#handleStopSending(frame);
 		} else if (frame.type === "connection_close") {
-			this.#closeReason = new Error(`Connection closed: ${frame.code.value}: ${frame.reason}`);
+			const code = Number(frame.code.value);
+			this.#closed = new Error(`Connection closed: ${code} ${frame.reason}`);
 			this.#ws.close();
+			this.#close(code, frame.reason);
 		} else if (frame.type === "transport_parameters") {
 			this.#handleTransportParameters(frame.params);
 		} else if (frame.type === "max_data") {
@@ -359,7 +360,6 @@ export default class Session implements WebTransport {
 			// 1. Try stream credit
 			const streamClaimed = flow.sendCredit.tryClaim(desired);
 			if (streamClaimed === 0n) {
-				if (this.#closed) throw this.#closeReason || new Error("Connection closed");
 				// Wait for stream credit, then release and retry to coordinate with conn credit
 				const claimed = await flow.sendCredit.claim(desired, signal);
 				flow.sendCredit.release(claimed);
@@ -370,7 +370,6 @@ export default class Session implements WebTransport {
 			const connClaimed = this.#connCredit.tryClaim(streamClaimed);
 			if (connClaimed === 0n) {
 				flow.sendCredit.release(streamClaimed);
-				if (this.#closed) throw this.#closeReason || new Error("Connection closed");
 				const claimed = await this.#connCredit.claim(1n, signal);
 				this.#connCredit.release(claimed);
 				continue;
@@ -667,11 +666,11 @@ export default class Session implements WebTransport {
 			},
 			abort,
 			write: async (chunk) => {
-				await Promise.race([this.#sendStreamData(id, chunk, cancel.signal), this.closed]);
+				await this.#sendStreamData(id, chunk, cancel.signal);
 			},
 			close: async () => {
 				const fin: Frame.Data = { type: "stream", id, data: new Uint8Array(), fin: true };
-				await Promise.race([this.#sendFrame(fin, cancel.signal), this.closed]);
+				await this.#sendFrame(fin, cancel.signal);
 			},
 		});
 	}
@@ -774,12 +773,9 @@ export default class Session implements WebTransport {
 	async createBidirectionalStream(): Promise<WebTransportBidirectionalStream> {
 		await this.ready;
 
-		if (this.#closed) {
-			throw this.#closeReason || new Error("Connection closed");
-		}
-
 		// Wait for stream count permit
 		await this.#bidiStreamCredit.claim(1n);
+		if (this.#closed) throw this.#closed;
 
 		const streamId = Stream.Id.create(this.#nextBiStreamId++, Stream.Dir.Bi, this.#isServer);
 		const streamIdVal = streamId.value.value;
@@ -819,12 +815,9 @@ export default class Session implements WebTransport {
 	async createUnidirectionalStream(): Promise<WritableStream<Uint8Array>> {
 		await this.ready;
 
-		if (this.#closed) {
-			throw this.#closed;
-		}
-
 		// Wait for stream count permit
 		await this.#uniStreamCredit.claim(1n);
+		if (this.#closed) throw this.#closed;
 
 		const streamId = Stream.Id.create(this.#nextUniStreamId++, Stream.Dir.Uni, this.#isServer);
 		const streamIdVal = streamId.value.value;
@@ -877,9 +870,9 @@ export default class Session implements WebTransport {
 		this.#streamFlow.clear();
 
 		// Close global credits so blocked claim() calls reject
-		this.#connCredit.close();
-		this.#bidiStreamCredit.close();
-		this.#uniStreamCredit.close();
+		this.#connCredit.close(this.#closed);
+		this.#bidiStreamCredit.close(this.#closed);
+		this.#uniStreamCredit.close(this.#closed);
 		this.#recvBiCredit.close();
 		this.#recvUniCredit.close();
 	}

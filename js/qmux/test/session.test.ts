@@ -409,3 +409,64 @@ test("a STREAM frame on a stream only we can send on ends the session", () => {
 	ws.receive(0n, "a", false, Stream.Dir.Uni, false);
 	expect(ws.sent.at(-1)?.type).toBe("connection_close");
 });
+
+test("a write or close that waits when the session closes is rejected", async () => {
+	const session = new Session("https://example.test");
+	const ws = FakeSocket.last;
+	ws.open();
+
+	const writing = (await session.createUnidirectionalStream()).getWriter();
+	const closing = (await session.createUnidirectionalStream()).getWriter();
+	ws.bufferedAmount = 1 << 20; // both wait for the socket to drain
+	const results = Promise.allSettled([writing.write(new Uint8Array(1)), closing.close()]);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+
+	session.close({ closeCode: 7, reason: "bye" });
+	const reason = new Error("Connection closed: 7 bye");
+	expect(await results).toEqual([
+		{ status: "rejected", reason },
+		{ status: "rejected", reason },
+	]);
+});
+
+test("the peer's close code and reason reach the app", async () => {
+	const session = new Session("https://example.test");
+	const ws = FakeSocket.last;
+	ws.open(0n);
+
+	const writer = (await session.createUnidirectionalStream()).getWriter();
+	const write = writer.write(new Uint8Array(1)).catch((error) => error); // waits for credit
+	ws.deliver({ type: "connection_close", code: VarInt.from(7), reason: "bye" });
+
+	ws.deliver({ type: "connection_close", code: VarInt.from(8), reason: "again" });
+
+	expect(await session.closed).toEqual({ closeCode: 7, reason: "bye" });
+	expect(await write).toEqual(new Error("Connection closed: 7 bye"));
+	await expect(session.createUnidirectionalStream()).rejects.toThrow("Connection closed: 7 bye");
+});
+
+for (const dir of ["bidi", "uni"]) {
+	test(`a ${dir} stream that gets its credit as the session closes sends nothing`, async () => {
+		for (let ticks = 0; ticks < 8; ticks++) {
+			const session = new Session("https://example.test");
+			const ws = FakeSocket.last;
+			ws.open();
+			const create = async () =>
+				dir === "uni"
+					? session.createUnidirectionalStream()
+					: (await session.createBidirectionalStream()).writable;
+			await create();
+			if (dir === "uni") await create(); // the limit is 2
+			const waiting = create();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			ws.deliver({ type: `max_streams_${dir as "uni" | "bidi"}`, max: 3n });
+			for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+			session.close();
+
+			const write = waiting.then((writable) => writable.getWriter().write(new Uint8Array(1)));
+			await expect(write).rejects.toThrow("Connection closed");
+			expect(ws.sent.at(-1)?.type).toBe("connection_close");
+		}
+	});
+}

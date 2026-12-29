@@ -8,8 +8,8 @@ export class Credit {
 	#used: bigint;
 	#max: bigint;
 	#released = 0n;
-	#closed = false;
-	#waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+	#closed?: Error;
+	#waiters: Array<() => void> = [];
 
 	constructor(max: bigint) {
 		this.#used = 0n;
@@ -34,21 +34,19 @@ export class Credit {
 
 		while (true) {
 			signal?.throwIfAborted();
-			if (this.#closed) throw new Error("closed");
+			if (this.#closed) throw this.#closed;
 
 			const claimed = this.tryClaim(limit);
 			if (claimed > 0n) return claimed;
 
-			await new Promise<void>((resolve, reject) => {
-				this.#waiters.push({ resolve, reject });
-			});
+			await new Promise<void>((resolve) => this.#waiters.push(resolve));
 		}
 	}
 
 	/** Return previously claimed credit (for rollback). */
 	release(amount: bigint): void {
 		this.#used = this.#used > amount ? this.#used - amount : 0n;
-		this.#wake();
+		this.wake();
 	}
 
 	/** Increase the max. Returns false if new_max < current max. */
@@ -56,22 +54,14 @@ export class Credit {
 		if (newMax < this.#max) return false;
 		if (newMax === this.#max) return true;
 		this.#max = newMax;
-		this.#wake();
+		this.wake();
 		return true;
 	}
 
 	/** Close the credit, rejecting all pending and future `claim()` calls. */
-	close(): void {
-		this.#closed = true;
-		const waiters = this.#waiters;
-		this.#waiters = [];
-		const err = new Error("closed");
-		for (const { reject } of waiters) reject(err);
-	}
-
-	/** Make waiting `claim()` calls check their signal again. */
-	wake(): void {
-		this.#wake();
+	close(reason = new Error("closed")): void {
+		this.#closed = reason;
+		this.wake();
 	}
 
 	/** Set used to max(used, value). Returns false if value > max (flow control violation). */
@@ -91,7 +81,7 @@ export class Credit {
 			const newMax = this.#max + this.#released;
 			this.#max = newMax;
 			this.#released = 0n;
-			this.#wake();
+			this.wake();
 			return newMax;
 		}
 		return null;
@@ -113,10 +103,11 @@ export class Credit {
 		return this.#used;
 	}
 
-	#wake(): void {
+	/** Make waiting `claim()` calls look again, at their signal too. */
+	wake(): void {
 		const waiters = this.#waiters;
 		this.#waiters = [];
-		for (const { resolve } of waiters) resolve();
+		for (const resolve of waiters) resolve();
 	}
 }
 
