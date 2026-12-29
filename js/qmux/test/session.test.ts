@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { Credit } from "../src/credit.ts";
 import * as Frame from "../src/frame.ts";
 import Session from "../src/session.ts";
 import * as Stream from "../src/stream.ts";
@@ -240,6 +241,31 @@ for (const [limit, maxData] of [
 		session.close();
 	});
 }
+
+test("a stopped stream does not wake the writers of other streams", async () => {
+	const session = new Session("https://example.test");
+	const ws = FakeSocket.last;
+	ws.open(0n);
+
+	// Both wait for connection credit.
+	const first = (await session.createUnidirectionalStream()).getWriter().write(new Uint8Array(1));
+	const second = (await session.createUnidirectionalStream()).getWriter().write(new Uint8Array(1));
+	first.catch(() => {});
+	await new Promise((resolve) => setTimeout(resolve, 20));
+
+	const tryClaim = spyOn(Credit.prototype, "tryClaim");
+	try {
+		ws.deliver({ type: "stop_sending", id: Stream.Id.create(0n, Stream.Dir.Uni, false), code: VarInt.from(7) });
+		await expect(first).rejects.toThrow("STOP_SENDING: 7");
+		expect(tryClaim).not.toHaveBeenCalled();
+	} finally {
+		tryClaim.mockRestore();
+	}
+
+	ws.deliver({ type: "max_data", max: 1n });
+	await second;
+	session.close();
+});
 
 test("RESET_STREAM can be the only frame of a stream", async () => {
 	const session = new Session("https://example.test", { config: { maxStreamsUni: 1n } });

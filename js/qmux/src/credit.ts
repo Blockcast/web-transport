@@ -9,7 +9,7 @@ export class Credit {
 	#max: bigint;
 	#released = 0n;
 	#closed?: Error;
-	#waiters: Array<() => void> = [];
+	#waiters = new Set<() => void>();
 
 	constructor(max: bigint) {
 		this.#used = 0n;
@@ -27,8 +27,8 @@ export class Credit {
 	}
 
 	/** Claim up to `limit` units, waiting until credit is available.
-	 *  Rejects if the credit has been closed, or with the reason of an aborted `signal`,
-	 *  which is seen once `wake` is called. Returns 0n for zero-limit requests. */
+	 *  Rejects if the credit has been closed, or with the reason of an aborted `signal`.
+	 *  Returns 0n for zero-limit requests. */
 	async claim(limit: bigint, signal?: AbortSignal): Promise<bigint> {
 		if (limit === 0n) return 0n;
 
@@ -39,14 +39,22 @@ export class Credit {
 			const claimed = this.tryClaim(limit);
 			if (claimed > 0n) return claimed;
 
-			await new Promise<void>((resolve) => this.#waiters.push(resolve));
+			await new Promise<void>((resolve) => {
+				const wake = () => {
+					this.#waiters.delete(wake);
+					signal?.removeEventListener("abort", wake);
+					resolve();
+				};
+				this.#waiters.add(wake);
+				signal?.addEventListener("abort", wake);
+			});
 		}
 	}
 
 	/** Return previously claimed credit (for rollback). */
 	release(amount: bigint): void {
 		this.#used = this.#used > amount ? this.#used - amount : 0n;
-		this.wake();
+		this.#wake();
 	}
 
 	/** Increase the max. Returns false if new_max < current max. */
@@ -54,14 +62,14 @@ export class Credit {
 		if (newMax < this.#max) return false;
 		if (newMax === this.#max) return true;
 		this.#max = newMax;
-		this.wake();
+		this.#wake();
 		return true;
 	}
 
 	/** Close the credit, rejecting all pending and future `claim()` calls. */
 	close(reason = new Error("closed")): void {
 		this.#closed = reason;
-		this.wake();
+		this.#wake();
 	}
 
 	/** Set used to max(used, value). Returns false if value > max (flow control violation). */
@@ -81,7 +89,7 @@ export class Credit {
 			const newMax = this.#max + this.#released;
 			this.#max = newMax;
 			this.#released = 0n;
-			this.wake();
+			this.#wake();
 			return newMax;
 		}
 		return null;
@@ -103,11 +111,9 @@ export class Credit {
 		return this.#used;
 	}
 
-	/** Make waiting `claim()` calls look again, at their signal too. */
-	wake(): void {
-		const waiters = this.#waiters;
-		this.#waiters = [];
-		for (const resolve of waiters) resolve();
+	/** Make waiting `claim()` calls look again. */
+	#wake(): void {
+		for (const wake of this.#waiters) wake();
 	}
 }
 

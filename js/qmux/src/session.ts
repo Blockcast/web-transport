@@ -688,8 +688,6 @@ export default class Session implements WebTransport {
 
 		const flow = this.#streamFlow.get(streamId);
 		stream.cancel.abort(reason);
-		flow?.sendCredit.wake();
-		this.#connCredit.wake();
 
 		this.#sendPriorityFrame({ type: "reset_stream", id, code, finalSize: flow?.sent ?? 0n });
 		this.#maybeDeleteStreamFlow(streamId);
