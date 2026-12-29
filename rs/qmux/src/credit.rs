@@ -128,25 +128,13 @@ impl Credit {
         });
     }
 
-    /// Increase the max. Returns error if new_max < current max.
-    pub fn increase_max(&self, new_max: u64) -> Result<(), Error> {
-        let mut ok = true;
+    /// Raise the max. A lower value changes nothing: updates can arrive out of order (RFC 9000 §4.1).
+    pub fn increase_max(&self, new_max: u64) {
         self.inner.send_if_modified(|state| {
-            if new_max < state.max {
-                ok = false;
-                return false;
-            }
-            if new_max == state.max {
-                return false;
-            }
-            state.max = new_max;
-            true
+            let raised = new_max > state.max;
+            state.max = state.max.max(new_max);
+            raised
         });
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::FlowControlError)
-        }
     }
 
     // --- Recv-side methods ---
@@ -185,24 +173,49 @@ impl Credit {
     }
 
     /// Report that `len` bytes have been consumed by the application.
-    /// Returns `Some(new_max)` if a window update should be sent.
-    pub fn consume(&self, len: u64) -> Option<u64> {
-        let mut update = None;
+    /// Calls `grant` with the new max if a window update should be sent.
+    ///
+    /// `grant` runs under the lock, and must not wait: a released qmux ends the session when a
+    /// smaller max follows a larger one.
+    pub fn consume(&self, len: u64, grant: impl FnOnce(u64)) {
         self.inner.send_if_modified(|state| {
             state.released += len;
 
             // Send a window update when: used + 2*released > max
             // i.e. more than half the remaining window has been consumed.
             if state.used + 2 * state.released > state.max {
-                let new_max = state.max + state.released;
-                state.max = new_max;
+                state.max += state.released;
                 state.released = 0;
-                update = Some(new_max);
+                grant(state.max);
                 true
             } else {
                 false
             }
         });
-        update
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_updates_are_sent_in_order() {
+        let credit = Credit::new(4);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let (credit, tx) = (&credit, tx.clone());
+                scope.spawn(move || {
+                    for _ in 0..100_000 {
+                        assert!(credit.receive(1));
+                        credit.consume(1, |max| tx.send(max).unwrap());
+                    }
+                });
+            }
+        });
+        drop(tx);
+        let sent: Vec<u64> = rx.iter().collect();
+        assert!(sent.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

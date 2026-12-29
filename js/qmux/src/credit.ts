@@ -8,8 +8,8 @@ export class Credit {
 	#used: bigint;
 	#max: bigint;
 	#released = 0n;
-	#closed = false;
-	#waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+	#closed?: Error;
+	#waiters = new Set<() => void>();
 
 	constructor(max: bigint) {
 		this.#used = 0n;
@@ -27,18 +27,26 @@ export class Credit {
 	}
 
 	/** Claim up to `limit` units, waiting until credit is available.
-	 *  Rejects if the credit has been closed. Returns 0n for zero-limit requests. */
-	async claim(limit: bigint): Promise<bigint> {
+	 *  Rejects if the credit has been closed, or with the reason of an aborted `signal`.
+	 *  Returns 0n for zero-limit requests. */
+	async claim(limit: bigint, signal?: AbortSignal): Promise<bigint> {
 		if (limit === 0n) return 0n;
 
 		while (true) {
-			if (this.#closed) throw new Error("closed");
+			signal?.throwIfAborted();
+			if (this.#closed) throw this.#closed;
 
 			const claimed = this.tryClaim(limit);
 			if (claimed > 0n) return claimed;
 
-			await new Promise<void>((resolve, reject) => {
-				this.#waiters.push({ resolve, reject });
+			await new Promise<void>((resolve) => {
+				const wake = () => {
+					this.#waiters.delete(wake);
+					signal?.removeEventListener("abort", wake);
+					resolve();
+				};
+				this.#waiters.add(wake);
+				signal?.addEventListener("abort", wake);
 			});
 		}
 	}
@@ -59,12 +67,9 @@ export class Credit {
 	}
 
 	/** Close the credit, rejecting all pending and future `claim()` calls. */
-	close(): void {
-		this.#closed = true;
-		const waiters = this.#waiters;
-		this.#waiters = [];
-		const err = new Error("closed");
-		for (const { reject } of waiters) reject(err);
+	close(reason = new Error("closed")): void {
+		this.#closed = reason;
+		this.#wake();
 	}
 
 	/** Set used to max(used, value). Returns false if value > max (flow control violation). */
@@ -106,10 +111,9 @@ export class Credit {
 		return this.#used;
 	}
 
+	/** Make waiting `claim()` calls look again. */
 	#wake(): void {
-		const waiters = this.#waiters;
-		this.#waiters = [];
-		for (const { resolve } of waiters) resolve();
+		for (const wake of this.#waiters) wake();
 	}
 }
 

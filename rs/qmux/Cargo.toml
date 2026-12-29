@@ -36,4 +36,4 @@ web-transport-proto = "0.6"
 web-transport-trait = "0.3"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }

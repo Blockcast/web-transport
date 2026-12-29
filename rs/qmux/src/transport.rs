@@ -9,6 +9,9 @@ use crate::Error;
 /// For TCP/TLS byte streams, the transport handles frame delimiting.
 pub trait Transport: Send + 'static {
     /// Send a message.
+    ///
+    /// Need not be cancel-safe: once it has dropped an unfinished `send`, the session only drops the
+    /// transport.
     fn send(&mut self, data: Bytes) -> impl std::future::Future<Output = Result<(), Error>> + Send;
 
     /// Receive the next complete message. Must be cancel-safe.
@@ -106,7 +109,7 @@ mod stream_transport {
         async fn recv(&mut self) -> Result<Bytes, Error> {
             loop {
                 if let Some(len) = frame_len(&self.buf)?.filter(|len| *len <= self.buf.len()) {
-                    // No copy here: the decoder copies STREAM payloads, so nothing keeps the read buffer pinned.
+                    // No copy here: the session copies STREAM payloads, so nothing keeps the read buffer pinned.
                     return Ok(self.buf.split_to(len).freeze());
                 }
 
@@ -152,6 +155,52 @@ mod stream_transport {
             assert_eq!(transport.recv().await.unwrap()[..], wire[9..]);
             drop(far);
             assert!(transport.recv().await.is_err());
+        }
+
+        #[tokio::test]
+        async fn unread_data_does_not_turn_a_close_into_a_reset() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            peer.write_all(&[0x10, 7]).await.unwrap(); // MAX_DATA 7
+            socket.readable().await.unwrap();
+
+            // `run()` sees the close first, so it reads nothing.
+            let config = crate::Config::new(crate::Version::QMux00, None);
+            let session = crate::Session::accept(StreamTransport::new(socket), config);
+            web_transport_trait::Session::close(&session, 7, "bye");
+
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.expect("connection reset");
+            assert!(wire.ends_with(b"bye"));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn nothing_follows_a_frame_that_was_cut_off() {
+            use web_transport_trait::{SendStream, Session};
+
+            let (near, mut far) = tokio::io::duplex(1024);
+            let config = crate::Config::new(crate::Version::QMux00, None);
+            let session = crate::Session::accept(StreamTransport::new(near), config.clone());
+            let params = crate::Frame::TransportParameters(config.to_transport_params());
+            far.write_all(&params.encode(config.version).unwrap())
+                .await
+                .unwrap();
+
+            let mut send = session.open_uni().await.unwrap();
+            send.write(&[7; MAX_FRAME_PAYLOAD]).await.unwrap();
+            session.close(7, "bye");
+            // The peer reads nothing until the session has given up.
+            let limit = std::time::Duration::from_secs(10);
+            let accept = tokio::time::timeout(limit, session.accept_uni()).await;
+            assert!(accept.expect("teardown hung").is_err());
+
+            let mut wire = Vec::new();
+            far.read_to_end(&mut wire).await.unwrap();
+            assert_eq!(wire.len(), 1024);
+            assert_eq!(wire[1023], 7);
         }
     }
 }
@@ -217,10 +266,8 @@ mod ws_transport {
                     }
                     tungstenite::Message::Ping(data) => {
                         use futures::SinkExt;
-                        self.ws
-                            .send(tungstenite::Message::Pong(data))
-                            .await
-                            .map_err(|_| Error::Closed)?;
+                        // A failed reply must not hide what is still to be read.
+                        self.ws.send(tungstenite::Message::Pong(data)).await.ok();
                         continue;
                     }
                     tungstenite::Message::Text(_)
@@ -236,6 +283,27 @@ mod ws_transport {
             use futures::SinkExt;
             self.ws.close().await.map_err(|_| Error::Closed)?;
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use futures::SinkExt;
+        use tokio_tungstenite::WebSocketStream;
+        use tungstenite::{protocol::Role, Message};
+
+        use super::*;
+
+        #[tokio::test]
+        async fn a_failed_pong_does_not_hide_what_follows() {
+            let (near, far) = tokio::io::duplex(1024);
+            let mut peer = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+            peer.send(Message::Ping(Bytes::new())).await.unwrap();
+            peer.send(Message::Binary("last".into())).await.unwrap();
+            drop(peer); // replies now fail
+
+            let ws = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+            assert_eq!(WsTransport::new(ws).recv().await.unwrap(), "last");
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::{
     collections::{hash_map, BTreeMap, HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -11,8 +11,9 @@ use crate::{
     ConnectionClose, Error, Frame, ResetStream, StopSending, Stream, StreamDir, StreamId,
     TransportParams, Version, MAX_FRAME_PAYLOAD,
 };
-use bytes::{Buf, BufMut, Bytes};
-use tokio::sync::{mpsc, watch};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
+use tokio::time::timeout;
 use web_transport_proto::VarInt;
 use web_transport_trait as generic;
 
@@ -44,8 +45,14 @@ pub struct Session {
     conn_recv_credit: Credit,
 }
 
-/// How long frames already received are still read after a failed `RESET_STREAM` send.
+/// How long frames already received are still read after a failed send.
 const SEND_FAILED_GRACE: Duration = Duration::from_secs(1);
+
+/// How long a closed session waits for one send: a peer may be slow, but not stuck.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long all queued frames may take, and then the peer to read them and close too.
+const TEARDOWN_LIMIT: Duration = Duration::from_secs(60);
 
 /// Record why the session ended; the first reason wins. `watch::Sender::send`
 /// would drop it when nothing is waiting on `closed()` yet.
@@ -102,6 +109,8 @@ struct SessionState<T: Transport> {
 
     outbound: (mpsc::Sender<Frame>, mpsc::Receiver<Frame>),
     outbound_priority: (mpsc::UnboundedSender<Frame>, mpsc::UnboundedReceiver<Frame>),
+    /// Resets and FINs waiting for `n` more `outbound` frames to be sent first.
+    held: VecDeque<(usize, Frame)>,
 
     accept_bi: mpsc::Sender<(SendStream, RecvStream)>,
     accept_uni: mpsc::Sender<RecvStream>,
@@ -113,6 +122,10 @@ struct SessionState<T: Transport> {
     recv_streams: HashMap<StreamId, RecvState>,
 
     closed: watch::Sender<Option<Error>>,
+    /// Notified after every send.
+    sent: Arc<Notify>,
+    /// The transport refused a frame: send no more.
+    send_failed: bool,
 
     // Flow control state
     conn_send_credit: Credit,
@@ -139,13 +152,26 @@ impl<T: Transport> SessionState<T> {
         }
 
         let mut closed = self.closed.subscribe();
-        // Resets waiting for `n` more `outbound` frames to be sent first.
-        let mut held_resets = VecDeque::new();
 
         loop {
             tokio::select! {
                 biased;
-                result = self.transport.recv() => {
+                // First, so that no run of frames, either way, can postpone teardown.
+                _ = async { closed.wait_for(|err| err.is_some()).await.ok(); } => {
+                    self.flush().await?;
+                    let err = closed.borrow().clone().unwrap_or(Error::Closed);
+                    if let Error::ConnectionClosed { code, reason } = err.clone() {
+                        self.transmit(ConnectionClose { code, reason }.into()).await?;
+                    }
+                    return Err(err);
+                }
+                // Not without room for a stream it may open: waiting for the app there would hold up
+                // everything else.
+                result = async {
+                    self.accept_uni.reserve().await.ok();
+                    self.accept_bi.reserve().await.ok();
+                    self.transport.recv().await
+                } => {
                     let data = result?;
                     if let Some(frame) = Frame::decode(data, self.config.version)? {
                         self.recv_frame(frame).await?;
@@ -157,20 +183,22 @@ impl<T: Transport> SessionState<T> {
                 }
                 frame = self.outbound_priority.1.recv() => {
                     match frame {
-                        // A reset must not overtake data queued before it: the peer would take
-                        // the late data for a new stream. Held, not flushed here, so that
-                        // recv() is still polled between those frames.
-                        Some(frame @ Frame::ResetStream(_)) if !self.outbound.1.is_empty() => {
-                            held_resets.push_back((self.outbound.1.len(), frame));
+                        // The end of a stream must not overtake data queued before it: the peer
+                        // would take the late data for a new stream. Held, not flushed here, so
+                        // that recv() is still polled between those frames.
+                        Some(frame @ (Frame::ResetStream(_) | Frame::Stream(_)))
+                            if !self.outbound.1.is_empty() =>
+                        {
+                            self.held.push_back((self.outbound.1.len(), frame));
                         }
                         Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
                 }
-                // One per turn, so that recv() is polled between resets too.
-                _ = std::future::ready(()), if held_resets.front().is_some_and(|(ahead, _)| *ahead == 0) => {
-                    if let Some((_, reset)) = held_resets.pop_front() {
-                        self.send_frame(reset).await?;
+                // One per turn, so that recv() is polled between held frames too.
+                _ = std::future::ready(()), if self.held.front().is_some_and(|(ahead, _)| *ahead == 0) => {
+                    if let Some((_, frame)) = self.held.pop_front() {
+                        self.send_frame(frame).await?;
                     }
                 }
                 frame = self.outbound.1.recv() => {
@@ -178,12 +206,9 @@ impl<T: Transport> SessionState<T> {
                         Some(frame) => self.send_frame(frame).await?,
                         None => return Err(Error::Closed),
                     };
-                    for (ahead, _) in &mut held_resets {
+                    for (ahead, _) in &mut self.held {
                         *ahead = ahead.saturating_sub(1);
                     }
-                }
-                _ = async { closed.wait_for(|err| err.is_some()).await.ok(); } => {
-                    return Err(closed.borrow().clone().unwrap_or(Error::Closed))
                 }
             }
         }
@@ -193,9 +218,7 @@ impl<T: Transport> SessionState<T> {
         // Apply peer's stream credit if transport params already received
         if self.params_received {
             if let Some(credit) = &send.stream_credit {
-                credit
-                    .increase_max(self.peer_params.initial_max_stream_data_uni)
-                    .ok();
+                credit.increase_max(self.peer_params.initial_max_stream_data_uni);
             }
         }
         self.send_streams.insert(id, send);
@@ -204,9 +227,7 @@ impl<T: Transport> SessionState<T> {
     fn register_bi(&mut self, id: StreamId, send: SendState, recv: RecvState) {
         if self.params_received {
             if let Some(credit) = &send.stream_credit {
-                credit
-                    .increase_max(self.peer_params.initial_max_stream_data_bidi_remote)
-                    .ok();
+                credit.increase_max(self.peer_params.initial_max_stream_data_bidi_remote);
             }
         }
         self.send_streams.insert(id, send);
@@ -226,9 +247,48 @@ impl<T: Transport> SessionState<T> {
     /// Send a QX_TRANSPORT_PARAMETERS frame with our defaults.
     async fn send_transport_parameters(&mut self) -> Result<(), Error> {
         let frame = Frame::TransportParameters(self.our_params.clone());
-        self.transport
-            .send(frame.encode(self.config.version)?)
-            .await
+        self.transmit(frame).await
+    }
+
+    /// Put a frame on the wire. A failed send ends the session only after `SEND_FAILED_GRACE`:
+    /// frames already received, maybe the peer's CONNECTION_CLOSE, must still be read.
+    async fn transmit(&mut self, frame: Frame) -> Result<(), Error> {
+        if self.send_failed {
+            return Ok(());
+        }
+        let data = frame.encode(self.config.version)?;
+        if let Err(err) = self.transport.send(data).await {
+            self.send_failed = true;
+            // Nothing else may ever report this failure.
+            let closed = self.closed.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(SEND_FAILED_GRACE).await;
+                set_closed(&closed, err);
+            });
+        }
+        self.sent.notify_one();
+        Ok(())
+    }
+
+    /// Send what was queued when the session closed, and nothing queued later, so that teardown is
+    /// not postponed.
+    async fn flush(&mut self) -> Result<(), Error> {
+        // Counted before the data: a FIN counted here has all its data counted below.
+        let priority = self.outbound_priority.1.len();
+        for _ in 0..self.outbound.1.len() {
+            if let Ok(frame) = self.outbound.1.try_recv() {
+                self.send_frame(frame).await?;
+            }
+        }
+        while let Some((_, frame)) = self.held.pop_front() {
+            self.send_frame(frame).await?;
+        }
+        for _ in 0..priority {
+            if let Ok(frame) = self.outbound_priority.1.try_recv() {
+                self.send_frame(frame).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn send_frame(&mut self, frame: Frame) -> Result<(), Error> {
@@ -255,22 +315,139 @@ impl<T: Transport> SessionState<T> {
                     self.send_streams.remove(&stream.id);
                 }
             }
-            Frame::StopSending(stop) => {
-                if stop.id.server_initiated() == self.is_server {
-                    // Late data for our own stream is recognized by its id.
-                    self.recv_streams.remove(&stop.id);
-                } else if let Some(recv) = self.recv_streams.get_mut(&stop.id) {
-                    // Keep the entry until the peer's FIN or RESET_STREAM, or data
-                    // still in flight would look like a new stream.
-                    recv.stopped = true;
-                }
+            // Late data for our own stream is recognized by its id. A peer's stream keeps
+            // its entry until FIN or RESET_STREAM, or that data would look like a new stream.
+            Frame::StopSending(stop) if stop.id.server_initiated() == self.is_server => {
+                self.recv_streams.remove(&stop.id);
             }
             _ => {}
         };
 
-        self.transport
-            .send(frame.encode(self.config.version)?)
-            .await
+        self.transmit(frame).await
+    }
+
+    /// Open a peer's stream and hand it to the app, unless it has been seen before.
+    ///
+    /// STREAM, RESET_STREAM and STOP_SENDING can each be the first frame to name it.
+    fn open_peer_stream(&mut self, id: StreamId) -> Result<(), Error> {
+        if self.is_server == id.server_initiated() || self.recv_streams.contains_key(&id) {
+            return Ok(());
+        }
+
+        // Validate stream count limits (QMux only)
+        // Per QUIC RFC 9000 §4.6, the limit applies to the stream index,
+        // not the count of seen streams. A peer opening stream index N
+        // implicitly opens all streams 0..N.
+        if self.config.version == Version::QMux00 {
+            let (credit, used) = match id.dir() {
+                StreamDir::Bi => (&self.recv_bi_credit, &mut self.used_bi),
+                StreamDir::Uni => (&self.recv_uni_credit, &mut self.used_uni),
+            };
+            if !credit.receive_up_to(id.index() + 1) {
+                return Err(Error::StreamLimitExceeded);
+            }
+            if !used.first_use(id.index()) {
+                return Ok(());
+            }
+        }
+
+        let (tx, rx) = mpsc::channel(1);
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let queued = Arc::<Mutex<Inbound>>::default();
+
+        // Determine initial stream recv window
+        let recv_window = if self.config.version == Version::QMux00 {
+            match id.dir() {
+                StreamDir::Bi => self.our_params.initial_max_stream_data_bidi_remote,
+                StreamDir::Uni => self.our_params.initial_max_stream_data_uni,
+            }
+        } else {
+            u64::MAX
+        };
+
+        let recv_credit = Credit::new(recv_window);
+
+        let slot = (self.config.version == Version::QMux00).then(|| {
+            Arc::new(StreamSlot {
+                dir: id.dir(),
+                credit: match id.dir() {
+                    StreamDir::Bi => self.recv_bi_credit.clone(),
+                    StreamDir::Uni => self.recv_uni_credit.clone(),
+                },
+                outbound_priority: self.outbound_priority.0.clone(),
+            })
+        });
+
+        let recv_backend = RecvState {
+            queued: queued.clone(),
+            inbound_data: tx,
+            inbound_reset: tx2,
+            recv_credit: recv_credit.clone(),
+            _slot: slot.clone(),
+        };
+
+        let recv_frontend = RecvStream {
+            id,
+            queued,
+            inbound_data: rx,
+            inbound_reset: rx2,
+            outbound_priority: self.outbound_priority.0.clone(),
+            buffer: Bytes::new(),
+            closed: None,
+            fin: false,
+            recv_credit,
+            conn_recv_credit: self.conn_recv_credit.clone(),
+            version: self.config.version,
+            _slot: slot,
+        };
+
+        match id.dir() {
+            StreamDir::Uni => {
+                self.accept_uni
+                    .try_send(recv_frontend)
+                    .map_err(|_| Error::Closed)?;
+            }
+            StreamDir::Bi => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let send_backend = SendState {
+                    inbound_stopped: tx,
+                    stream_credit: if self.config.version == Version::QMux00 {
+                        // Peer opened this bidi stream, so our send limit
+                        // is their bidi_local (they are local to this stream)
+                        Some(Credit::new(
+                            self.peer_params.initial_max_stream_data_bidi_local,
+                        ))
+                    } else {
+                        None
+                    },
+                    sent: 0,
+                };
+
+                let send_frontend = SendStream {
+                    id,
+                    outbound: self.outbound.0.clone(),
+                    outbound_priority: self.outbound_priority.0.clone(),
+                    inbound_stopped: rx,
+                    offset: 0,
+                    closed: None,
+                    fin: false,
+                    stream_credit: send_backend.stream_credit.clone(),
+                    conn_credit: if self.config.version == Version::QMux00 {
+                        Some(self.conn_send_credit.clone())
+                    } else {
+                        None
+                    },
+                };
+
+                self.send_streams.insert(id, send_backend);
+                self.accept_bi
+                    .try_send((send_frontend, recv_frontend))
+                    .map_err(|_| Error::Closed)?;
+            }
+        };
+
+        self.recv_streams.insert(id, recv_backend);
+        Ok(())
     }
 
     async fn recv_frame(&mut self, frame: Frame) -> Result<(), Error> {
@@ -289,188 +466,49 @@ impl<T: Transport> SessionState<T> {
 
                 // Validate receive-side flow control
                 let data_len = stream.data.len() as u64;
-                if data_len > 0 {
-                    // Connection-level check
-                    if !self.conn_recv_credit.receive(data_len) {
-                        return Err(Error::FlowControlError);
-                    }
-
-                    // Stream-level check (for existing streams)
-                    if let Some(recv) = self.recv_streams.get(&stream.id) {
-                        if !recv.recv_credit.receive(data_len) {
-                            return Err(Error::FlowControlError);
-                        }
-                    }
-                    // For new streams, we check after creation below
+                if data_len > 0 && !self.conn_recv_credit.receive(data_len) {
+                    return Err(Error::FlowControlError);
                 }
 
-                match self.recv_streams.entry(stream.id) {
-                    hash_map::Entry::Vacant(e) => {
-                        if self.is_server == stream.id.server_initiated() {
-                            // Already closed, ignore it.
-                            discard(&self.conn_recv_credit, &self.outbound_priority.0, data_len);
-                            return Ok(());
-                        }
+                self.open_peer_stream(stream.id)?;
 
-                        // Validate stream count limits (QMux only)
-                        // Per QUIC RFC 9000 §4.6, the limit applies to the stream index,
-                        // not the count of seen streams. A peer opening stream index N
-                        // implicitly opens all streams 0..N.
-                        if self.config.version == Version::QMux00 {
-                            let (credit, used) = match stream.id.dir() {
-                                StreamDir::Bi => (&self.recv_bi_credit, &mut self.used_bi),
-                                StreamDir::Uni => (&self.recv_uni_credit, &mut self.used_uni),
-                            };
-                            if !credit.receive_up_to(stream.id.index() + 1) {
-                                return Err(Error::StreamLimitExceeded);
-                            }
-                            if !used.first_use(stream.id.index()) {
-                                // Already closed, ignore it.
-                                discard(
-                                    &self.conn_recv_credit,
-                                    &self.outbound_priority.0,
-                                    data_len,
-                                );
-                                return Ok(());
-                            }
-                        }
-
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        let (tx2, rx2) = mpsc::unbounded_channel();
-
-                        // Determine initial stream recv window
-                        let recv_window = if self.config.version == Version::QMux00 {
-                            match stream.id.dir() {
-                                StreamDir::Bi => {
-                                    self.our_params.initial_max_stream_data_bidi_remote
-                                }
-                                StreamDir::Uni => self.our_params.initial_max_stream_data_uni,
-                            }
-                        } else {
-                            u64::MAX
-                        };
-
-                        let recv_credit = Credit::new(recv_window);
-
-                        // Validate stream-level for the first frame on new stream
-                        if data_len > 0 && !recv_credit.receive(data_len) {
-                            return Err(Error::FlowControlError);
-                        }
-
-                        let slot = (self.config.version == Version::QMux00).then(|| {
-                            Arc::new(StreamSlot {
-                                dir: stream.id.dir(),
-                                credit: match stream.id.dir() {
-                                    StreamDir::Bi => self.recv_bi_credit.clone(),
-                                    StreamDir::Uni => self.recv_uni_credit.clone(),
-                                },
-                                outbound_priority: self.outbound_priority.0.clone(),
-                            })
-                        });
-
-                        let recv_backend = RecvState {
-                            inbound_data: tx,
-                            inbound_reset: tx2,
-                            recv_credit: recv_credit.clone(),
-                            stopped: false,
-                            _slot: slot.clone(),
-                        };
-
-                        let recv_frontend = RecvStream {
-                            id: stream.id,
-                            inbound_data: rx,
-                            inbound_reset: rx2,
-                            outbound_priority: self.outbound_priority.0.clone(),
-                            buffer: Bytes::new(),
-                            closed: None,
-                            fin: false,
-                            recv_credit,
-                            conn_recv_credit: self.conn_recv_credit.clone(),
-                            version: self.config.version,
-                            _slot: slot,
-                        };
-
-                        match stream.id.dir() {
-                            StreamDir::Uni => {
-                                self.accept_uni
-                                    .send(recv_frontend)
-                                    .await
-                                    .map_err(|_| Error::Closed)?;
-                            }
-                            StreamDir::Bi => {
-                                let (tx, rx) = mpsc::unbounded_channel();
-                                let send_backend = SendState {
-                                    inbound_stopped: tx,
-                                    stream_credit: if self.config.version == Version::QMux00 {
-                                        // Peer opened this bidi stream, so our send limit
-                                        // is their bidi_local (they are local to this stream)
-                                        Some(Credit::new(
-                                            self.peer_params.initial_max_stream_data_bidi_local,
-                                        ))
-                                    } else {
-                                        None
-                                    },
-                                    sent: 0,
-                                };
-
-                                let send_frontend = SendStream {
-                                    id: stream.id,
-                                    outbound: self.outbound.0.clone(),
-                                    outbound_priority: self.outbound_priority.0.clone(),
-                                    inbound_stopped: rx,
-                                    offset: 0,
-                                    closed: None,
-                                    fin: false,
-                                    stream_credit: send_backend.stream_credit.clone(),
-                                    conn_credit: if self.config.version == Version::QMux00 {
-                                        Some(self.conn_send_credit.clone())
-                                    } else {
-                                        None
-                                    },
-                                };
-
-                                self.send_streams.insert(stream.id, send_backend);
-                                self.accept_bi
-                                    .send((send_frontend, recv_frontend))
-                                    .await
-                                    .map_err(|_| Error::Closed)?;
-                            }
-                        };
-
-                        let fin = stream.fin;
-                        recv_backend.inbound_data.send(stream).ok();
-
-                        if !fin {
-                            e.insert(recv_backend);
-                        }
-                    }
-                    hash_map::Entry::Occupied(mut e) => {
-                        let fin = stream.fin;
-                        if e.get().stopped {
-                            discard(&self.conn_recv_credit, &self.outbound_priority.0, data_len);
-                        } else if data_len > 0 || fin {
-                            // An empty frame without FIN has nothing to deliver.
-                            e.get_mut().inbound_data.send(stream).ok();
-                        }
-                        if fin {
-                            e.remove();
-                        }
-                    }
+                let hash_map::Entry::Occupied(e) = self.recv_streams.entry(stream.id) else {
+                    // Already closed, ignore it.
+                    discard(&self.conn_recv_credit, &self.outbound_priority.0, data_len);
+                    return Ok(());
                 };
+                if data_len > 0 && !e.get().recv_credit.receive(data_len) {
+                    return Err(Error::FlowControlError);
+                }
+                if !e.get().queue(&stream) {
+                    discard(&self.conn_recv_credit, &self.outbound_priority.0, data_len);
+                }
+                if stream.fin {
+                    e.remove();
+                }
             }
             Frame::ResetStream(reset) => {
                 if !reset.id.can_recv(self.is_server) {
                     return Err(Error::InvalidStreamId);
                 }
 
-                if let hash_map::Entry::Occupied(mut e) = self.recv_streams.entry(reset.id) {
-                    e.get_mut().inbound_reset.send(reset).ok();
-                    e.remove();
+                // It can be the only frame of a stream, which still uses up a stream slot.
+                if self.config.version == Version::QMux00 {
+                    self.open_peer_stream(reset.id)?;
+                }
+
+                if let Some(recv) = self.recv_streams.remove(&reset.id) {
+                    recv.inbound_reset.send(reset).ok();
                 }
             }
             Frame::StopSending(stop) => {
                 if !stop.id.can_send(self.is_server) {
                     return Err(Error::InvalidStreamId);
+                }
+
+                // It can overtake the first STREAM frame of the peer's bidi stream.
+                if self.config.version == Version::QMux00 && stop.id.dir() == StreamDir::Bi {
+                    self.open_peer_stream(stop.id)?;
                 }
 
                 // Answer now, as QUIC does: the peer holds the stream slot until it gets
@@ -482,43 +520,31 @@ impl<T: Transport> SessionState<T> {
                         final_size: send.sent,
                     };
                     send.inbound_stopped.send(stop).ok();
-                    let reset = Frame::from(reset).encode(self.config.version)?;
-                    if let Err(err) = self.transport.send(reset).await {
-                        // Frames already received, maybe the peer's CONNECTION_CLOSE, must
-                        // still be read; but nothing else may ever report this failure.
-                        let closed = self.closed.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(SEND_FAILED_GRACE).await;
-                            set_closed(&closed, err);
-                        });
-                    }
+                    self.transmit(reset.into()).await?;
                 }
             }
             Frame::ConnectionClose(close) => {
-                set_closed(
-                    &self.closed,
-                    Error::ConnectionClosed {
-                        code: close.code,
-                        reason: close.reason,
-                    },
-                );
+                return Err(Error::ConnectionClosed {
+                    code: close.code,
+                    reason: close.reason,
+                });
             }
             // Flow control frames
             Frame::MaxData(max) => {
-                self.conn_send_credit.increase_max(max)?;
+                self.conn_send_credit.increase_max(max);
             }
             Frame::MaxStreamData { id, max } => {
                 if let Some(send) = self.send_streams.get(&id) {
                     if let Some(credit) = &send.stream_credit {
-                        credit.increase_max(max)?;
+                        credit.increase_max(max);
                     }
                 }
             }
             Frame::MaxStreamsBidi(max) => {
-                self.open_bi_credit.increase_max(max)?;
+                self.open_bi_credit.increase_max(max);
             }
             Frame::MaxStreamsUni(max) => {
-                self.open_uni_credit.increase_max(max)?;
+                self.open_uni_credit.increase_max(max);
             }
             // Informational frames — peer is telling us they're blocked.
             // We don't need to act on these since we auto-tune windows.
@@ -539,17 +565,13 @@ impl<T: Transport> SessionState<T> {
         self.params_received = true;
 
         // Set connection-level send credit from peer's initial_max_data
-        self.conn_send_credit
-            .increase_max(params.initial_max_data)
-            .ok();
+        self.conn_send_credit.increase_max(params.initial_max_data);
 
         // Set stream count limits from peer's params
         self.open_bi_credit
-            .increase_max(params.initial_max_streams_bidi)
-            .ok();
+            .increase_max(params.initial_max_streams_bidi);
         self.open_uni_credit
-            .increase_max(params.initial_max_streams_uni)
-            .ok();
+            .increase_max(params.initial_max_streams_uni);
 
         // Update per-stream send credits for already-opened streams
         for (id, send) in &self.send_streams {
@@ -566,7 +588,7 @@ impl<T: Transport> SessionState<T> {
                     }
                     StreamDir::Uni => params.initial_max_stream_data_uni,
                 };
-                credit.increase_max(initial).ok();
+                credit.increase_max(initial);
             }
         }
 
@@ -599,8 +621,10 @@ impl Session {
         let version = config.version;
         let our_params = config.to_transport_params();
 
-        let (accept_bi_tx, accept_bi_rx) = mpsc::channel(1024);
-        let (accept_uni_tx, accept_uni_rx) = mpsc::channel(1024);
+        // A stream counts against its limit while it waits here, so on qmux-00 one place stays free.
+        let queue = |limit: u64| limit.clamp(1023, Semaphore::MAX_PERMITS as u64 - 1) as usize + 1;
+        let (accept_bi_tx, accept_bi_rx) = mpsc::channel(queue(config.max_streams_bidi));
+        let (accept_uni_tx, accept_uni_rx) = mpsc::channel(queue(config.max_streams_uni));
 
         let (create_uni_tx, create_uni_rx) = mpsc::channel(8);
         let (create_bi_tx, create_bi_rx) = mpsc::channel(8);
@@ -650,6 +674,7 @@ impl Session {
             config: config.clone(),
             outbound: (outbound_tx.clone(), outbound_rx),
             outbound_priority: (outbound_priority_tx.clone(), outbound_priority_rx),
+            held: VecDeque::new(),
             accept_bi: accept_bi_tx,
             accept_uni: accept_uni_tx,
             create_uni: create_uni_rx,
@@ -658,6 +683,8 @@ impl Session {
             send_streams: HashMap::new(),
             recv_streams: HashMap::new(),
             closed: closed.clone(),
+            sent: Arc::default(),
+            send_failed: false,
             conn_send_credit: conn_send_credit.clone(),
             conn_recv_credit: conn_recv_credit.clone(),
             our_params: our_params.clone(),
@@ -693,7 +720,19 @@ impl Session {
     fn new<T: Transport>(transport: T, is_server: bool, config: Config) -> Self {
         let (session, mut backend) = Self::build(transport, is_server, config);
         tokio::spawn(async move {
-            let err = backend.run().await.err().unwrap_or(Error::Closed);
+            let mut closed = backend.closed.subscribe();
+            let sent = backend.sent.clone();
+            let err = tokio::select! {
+                result = backend.run() => result.err().unwrap_or(Error::Closed),
+                // `run()` does not see the close while a peer that stopped reading holds up a send.
+                _ = async {
+                    closed.wait_for(|err| err.is_some()).await.ok();
+                    let sending = async {
+                        while timeout(TEARDOWN_TIMEOUT, sent.notified()).await.is_ok() {}
+                    };
+                    timeout(TEARDOWN_LIMIT, sending).await.ok();
+                } => Error::Closed,
+            };
             // Close all credits so blocked claim()/available() calls unblock
             backend.open_bi_credit.close();
             backend.open_uni_credit.close();
@@ -702,13 +741,15 @@ impl Session {
             for send in backend.send_streams.values() {
                 send.close_credit();
             }
+            // Otherwise the last send may have been cut off inside a frame, and nothing can follow that.
+            let graceful = matches!(err, Error::ConnectionClosed { .. });
             set_closed(&backend.closed, err);
 
             // Streams run() never registered have waiting writers too. Drain them last:
             // recv() waits for every reserved send, and its caller may never poll it.
-            let (mut create_uni, mut create_bi) = {
+            let (mut create_uni, mut create_bi, mut transport) = {
                 let backend = backend; // drops every other field here
-                (backend.create_uni, backend.create_bi)
+                (backend.create_uni, backend.create_bi, backend.transport)
             };
             create_uni.close();
             create_bi.close();
@@ -722,6 +763,17 @@ impl Session {
                     while let Some((_, send, _)) = create_bi.recv().await {
                         send.close_credit();
                     }
+                },
+                // Dropping a TCP socket with unread data resets the connection, and the peer can
+                // lose what it has not read, so discard until it closes too. A window update after
+                // the drop does the same, so silence is no reason to stop.
+                async move {
+                    let shutdown = async {
+                        if graceful && transport.close().await.is_ok() {
+                            while transport.recv().await.is_ok() {}
+                        }
+                    };
+                    timeout(TEARDOWN_LIMIT, shutdown).await.ok();
                 },
             );
         });
@@ -848,7 +900,8 @@ impl generic::Session for Session {
             },
         };
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(1);
+        let queued = Arc::<Mutex<Inbound>>::default();
         let recv_window = if self.config.version == Version::QMux00 {
             self.config.max_stream_data_bidi_local
         } else {
@@ -856,14 +909,15 @@ impl generic::Session for Session {
         };
         let recv_credit = Credit::new(recv_window);
         let recv_backend = RecvState {
+            queued: queued.clone(),
             inbound_data: tx,
             inbound_reset: tx2,
             recv_credit: recv_credit.clone(),
-            stopped: false,
             _slot: None, // We initiated this stream, no stream count tracking
         };
         let recv_frontend = RecvStream {
             id,
+            queued,
             inbound_data: rx,
             inbound_reset: rx2,
             outbound_priority: self.outbound_priority.clone(),
@@ -882,12 +936,7 @@ impl generic::Session for Session {
     }
 
     fn close(&self, code: u32, reason: &str) {
-        let frame = ConnectionClose {
-            code: VarInt::from(code),
-            reason: reason.to_string(),
-        };
-        let _ = self.outbound_priority.send(frame.into());
-
+        // `run()` sends the frame: queued from here, it could overtake data.
         set_closed(
             &self.closed,
             Error::ConnectionClosed {
@@ -943,7 +992,7 @@ pub struct SendStream {
     id: StreamId,
 
     outbound: mpsc::Sender<Frame>,                   // STREAM
-    outbound_priority: mpsc::UnboundedSender<Frame>, // RESET_STREAM
+    outbound_priority: mpsc::UnboundedSender<Frame>, // RESET_STREAM, or FIN if `outbound` is full
     inbound_stopped: mpsc::UnboundedReceiver<StopSending>,
 
     offset: u64,
@@ -1166,11 +1215,9 @@ impl generic::SendStream for SendStream {
             fin: true,
         };
 
+        // Not in a new task when the queue is full: the session might end before it gets a slot.
         if let Err(e) = self.outbound.try_send(frame.into()) {
-            let outbound = self.outbound.clone();
-            tokio::spawn(async move {
-                outbound.send(e.into_inner()).await.ok();
-            });
+            self.outbound_priority.send(e.into_inner()).ok();
         }
 
         self.fin = true;
@@ -1190,13 +1237,53 @@ impl generic::SendStream for SendStream {
     }
 }
 
+/// Received data the app has not taken yet.
+///
+/// Frames are joined into pieces of up to [MAX_FRAME_PAYLOAD] bytes, so the memory held does not
+/// grow with the number of frames, and a chunk the app keeps holds at most one piece.
+#[derive(Default)]
+struct Inbound {
+    pieces: VecDeque<BytesMut>,
+    fin: bool,
+    /// The app will read no more: drop what still arrives.
+    stopped: bool,
+}
+
 pub(crate) struct RecvState {
-    inbound_data: mpsc::UnboundedSender<Stream>,
+    queued: Arc<Mutex<Inbound>>,
+    /// Wakes the reader: `queued` changed.
+    inbound_data: mpsc::Sender<()>,
     inbound_reset: mpsc::UnboundedSender<ResetStream>,
     recv_credit: Credit,
-    /// We sent STOP_SENDING: discard what still arrives.
-    stopped: bool,
     _slot: Option<Arc<StreamSlot>>,
+}
+
+impl RecvState {
+    /// Copies the payload, so nothing keeps the receive buffer it came from.
+    ///
+    /// False if the app will not read it.
+    #[must_use]
+    fn queue(&self, stream: &Stream) -> bool {
+        {
+            let mut queued = self.queued.lock().unwrap();
+            if queued.stopped {
+                return false;
+            }
+            match queued.pieces.back_mut() {
+                Some(last) if last.len() + stream.data.len() <= MAX_FRAME_PAYLOAD => {
+                    last.extend_from_slice(&stream.data)
+                }
+                _ if !stream.data.is_empty() => {
+                    queued.pieces.push_back(BytesMut::from(&stream.data[..]))
+                }
+                _ => {}
+            }
+            queued.fin |= stream.fin;
+        }
+        // Full means a wake is already pending.
+        self.inbound_data.try_send(()).ok();
+        true
+    }
 }
 
 /// One of the peer's streams against our limit. The app's `RecvStream` and the
@@ -1210,21 +1297,21 @@ struct StreamSlot {
 
 impl Drop for StreamSlot {
     fn drop(&mut self) {
-        if let Some(new_max) = self.credit.consume(1) {
+        self.credit.consume(1, |max| {
             let frame = match self.dir {
-                StreamDir::Bi => Frame::MaxStreamsBidi(new_max),
-                StreamDir::Uni => Frame::MaxStreamsUni(new_max),
+                StreamDir::Bi => Frame::MaxStreamsBidi(max),
+                StreamDir::Uni => Frame::MaxStreamsUni(max),
             };
             self.outbound_priority.send(frame).ok();
-        }
+        });
     }
 }
 
 /// Give the connection window back for data nobody will read.
 fn discard(conn: &Credit, outbound: &mpsc::UnboundedSender<Frame>, len: u64) {
-    if let Some(max) = conn.consume(len) {
+    conn.consume(len, |max| {
         outbound.send(Frame::MaxData(max)).ok();
-    }
+    });
 }
 
 /// The receive half of a multiplexed stream.
@@ -1233,7 +1320,8 @@ pub struct RecvStream {
     version: Version,
 
     outbound_priority: mpsc::UnboundedSender<Frame>, // STOP_SENDING
-    inbound_data: mpsc::UnboundedReceiver<Stream>,
+    queued: Arc<Mutex<Inbound>>,
+    inbound_data: mpsc::Receiver<()>,
     inbound_reset: mpsc::UnboundedReceiver<ResetStream>,
 
     buffer: Bytes,
@@ -1255,7 +1343,32 @@ impl RecvStream {
         }
 
         self.closed = Some(Error::StreamReset(code));
+        self.discard_queued();
         Error::StreamReset(code)
+    }
+
+    /// Move the oldest queued piece into the empty `buffer`.
+    fn take_queued(&mut self) {
+        let mut queued = self.queued.lock().unwrap();
+        if let Some(piece) = queued.pieces.pop_front() {
+            self.buffer = piece.freeze();
+        }
+        self.fin |= queued.fin;
+    }
+
+    /// Drop the data still queued and return its connection window.
+    fn discard_queued(&self) {
+        let pieces = std::mem::take(&mut self.queued.lock().unwrap().pieces);
+        let len: usize = pieces.iter().map(BytesMut::len).sum();
+        discard(&self.conn_recv_credit, &self.outbound_priority, len as u64);
+    }
+
+    /// The app will read no more: drop all unread data, now and as it arrives.
+    fn discard_unread(&mut self) {
+        self.queued.lock().unwrap().stopped = true;
+        self.discard_queued();
+        let len = std::mem::take(&mut self.buffer).len();
+        discard(&self.conn_recv_credit, &self.outbound_priority, len as u64);
     }
 
     /// Report consumed bytes to flow control, sending window updates as needed.
@@ -1265,19 +1378,15 @@ impl RecvStream {
         }
 
         // Per-stream window update
-        if let Some(new_max) = self.recv_credit.consume(len) {
-            let frame = Frame::MaxStreamData {
-                id: self.id,
-                max: new_max,
-            };
+        self.recv_credit.consume(len, |max| {
+            let frame = Frame::MaxStreamData { id: self.id, max };
             self.outbound_priority.send(frame).ok();
-        }
+        });
 
         // Connection-level window update
-        if let Some(new_max) = self.conn_recv_credit.consume(len) {
-            let frame = Frame::MaxData(new_max);
-            self.outbound_priority.send(frame).ok();
-        }
+        self.conn_recv_credit.consume(len, |max| {
+            self.outbound_priority.send(Frame::MaxData(max)).ok();
+        });
     }
 }
 
@@ -1286,6 +1395,8 @@ impl Drop for RecvStream {
         if !self.fin && self.closed.is_none() {
             generic::RecvStream::stop(self, 0);
         }
+        // A finished stream can be dropped unread too.
+        self.discard_unread();
     }
 }
 
@@ -1294,6 +1405,11 @@ impl generic::RecvStream for RecvStream {
 
     async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>, Self::Error> {
         loop {
+            // Before `fin`, which `closed()` sets while data is still queued.
+            if self.buffer.is_empty() && self.closed.is_none() {
+                self.take_queued();
+            }
+
             if !self.buffer.is_empty() {
                 let to_read = max.min(self.buffer.len());
                 let data = self.buffer.split_to(to_read);
@@ -1304,20 +1420,17 @@ impl generic::RecvStream for RecvStream {
                 return Ok(Some(data));
             }
 
-            if self.fin {
-                return Ok(None);
-            }
-
+            // Before `fin`: `stop()` may have dropped data ahead of the end.
             if let Some(error) = &self.closed {
                 return Err(error.clone());
             }
 
+            if self.fin {
+                return Ok(None);
+            }
+
             tokio::select! {
-                Some(stream) = self.inbound_data.recv() => {
-                    assert_eq!(stream.id, self.id);
-                    self.fin = stream.fin;
-                    self.buffer = stream.data;
-                }
+                Some(()) = self.inbound_data.recv() => {}
                 Some(reset) = self.inbound_reset.recv() => {
                     return Err(self.recv_reset(reset.code));
                 }
@@ -1339,14 +1452,12 @@ impl generic::RecvStream for RecvStream {
             return Ok(Some(to_read));
         }
 
-        Ok(match self.read_chunk(buf.remaining_mut()).await? {
-            Some(data) if !data.is_empty() => {
-                let size = data.len();
-                buf.put(data);
-                Some(size)
-            }
-            _ => None,
-        })
+        // `None` is the end of the stream only: a full `buf` reads 0.
+        Ok(self.read_chunk(buf.remaining_mut()).await?.map(|data| {
+            let size = data.len();
+            buf.put(data);
+            size
+        }))
     }
 
     async fn read(&mut self, mut buf: &mut [u8]) -> Result<Option<usize>, Self::Error> {
@@ -1359,6 +1470,7 @@ impl generic::RecvStream for RecvStream {
 
         self.outbound_priority.send(frame.into()).ok();
         self.closed = Some(Error::StreamStop(code));
+        self.discard_unread();
     }
 
     async fn closed(&mut self) -> Result<(), Self::Error> {
@@ -1367,6 +1479,7 @@ impl generic::RecvStream for RecvStream {
         }
 
         loop {
+            self.fin |= self.queued.lock().unwrap().fin;
             if self.fin {
                 return Ok(());
             }
@@ -1375,11 +1488,7 @@ impl generic::RecvStream for RecvStream {
                 Some(reset) = self.inbound_reset.recv() => {
                     return Err(self.recv_reset(reset.code));
                 }
-                Some(stream) = self.inbound_data.recv() => {
-                    assert_eq!(stream.id, self.id);
-                    self.buffer = stream.data;
-                    self.fin = stream.fin;
-                }
+                Some(()) = self.inbound_data.recv() => {}
                 else => {
                     return Err(Error::Closed);
                 }
@@ -1576,7 +1685,8 @@ mod tests {
         // The discarded bytes went back to the connection window.
         let data = tokio::time::timeout(Duration::from_secs(1), wire.recv()).await;
         let frame = Frame::decode(data.expect("no MAX_DATA").unwrap(), Version::QMux00).unwrap();
-        assert!(matches!(frame, Some(Frame::MaxData(14))), "{frame:?}");
+        // 1 unread byte plus 6 late ones.
+        assert!(matches!(frame, Some(Frame::MaxData(15))), "{frame:?}");
     }
 
     #[tokio::test]
@@ -1694,7 +1804,7 @@ mod tests {
         assert_eq!(stream.outbound.capacity(), 1);
 
         // One frame per `write`.
-        stream_credit.increase_max(u64::MAX >> 2).unwrap();
+        stream_credit.increase_max(u64::MAX >> 2);
         let written = timeout(wait, stream.write(&data))
             .await
             .expect("one frame fits");
@@ -1721,6 +1831,24 @@ mod tests {
     fn deliver(peer: &mpsc::UnboundedSender<Bytes>, frame: impl Into<Frame>) {
         let frame: Frame = frame.into();
         peer.send(frame.encode(Version::QMux00).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lower_limit_is_ignored() {
+        let (session, peer, _wire) = connect(1 << 20);
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"x").await.unwrap();
+        let (id, max) = (send.id, 1);
+        deliver(&peer, Frame::MaxData(max));
+        deliver(&peer, Frame::MaxStreamData { id, max });
+        deliver(&peer, Frame::MaxStreamsUni(max));
+        deliver(&peer, Frame::MaxStreamsBidi(0));
+
+        deliver(&peer, uni(0, "still open", true));
+        let mut recv = session.accept_uni().await.unwrap();
+        assert_eq!(recv.read_chunk(99).await.unwrap().unwrap(), "still open");
+        let write = timeout(Duration::from_secs(1), send.write(b"x")).await;
+        assert_eq!(write.expect("write hung").unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1768,7 +1896,7 @@ mod tests {
         let mut config = Config::new(Version::QMux00, None);
         config.max_data = 8;
         let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
-        backend.open_bi_credit.increase_max(1).unwrap();
+        backend.open_bi_credit.increase_max(1);
 
         let (_send, mut recv) = session.open_bi().await.unwrap();
         recv.stop(7);
@@ -1817,15 +1945,11 @@ mod tests {
         let (sent, mut wire) = mpsc::unbounded_channel();
         let config = Config::new(Version::QMux00, None);
         let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
-        backend.open_uni_credit.increase_max(1).unwrap();
-        backend.conn_send_credit.increase_max(4).unwrap();
+        backend.open_uni_credit.increase_max(1);
+        backend.conn_send_credit.increase_max(4);
 
         let mut send = session.open_uni().await.unwrap();
-        send.stream_credit
-            .as_ref()
-            .unwrap()
-            .increase_max(4)
-            .unwrap();
+        send.stream_credit.as_ref().unwrap().increase_max(4);
         send.write(b"data").await.unwrap();
 
         let stop = StopSending {
@@ -1873,8 +1997,8 @@ mod tests {
         assert!(timeout(wait, &mut starved).await.is_err());
         assert_eq!(session.create_uni.capacity(), 8);
 
-        session.open_uni_credit.increase_max(100).unwrap();
-        session.open_bi_credit.increase_max(100).unwrap();
+        session.open_uni_credit.increase_max(100);
+        session.open_bi_credit.increase_max(100);
 
         // Credit wakes the waiting open, which takes one of the 8 uni slots.
         let woken = timeout(wait, &mut starved).await.unwrap().unwrap();
@@ -1951,6 +2075,459 @@ mod tests {
         assert!(matches!(err, Ok(Error::Closed)), "{err:?}");
     }
 
+    #[tokio::test]
+    async fn a_reset_can_be_the_only_frame_of_a_stream() {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let mut config = Config::new(Version::QMux00, None);
+        config.max_streams_uni = 1;
+        let session = Session::connect(Pipe { inbound, sent }, config);
+        next_frame(&mut wire).await; // transport parameters
+
+        let reset = ResetStream {
+            id: StreamId::new(0, StreamDir::Uni, true),
+            code: VarInt::from(7u32),
+            final_size: 0,
+        };
+        deliver(&peer, reset.clone());
+        let mut recv = timeout(Duration::from_secs(1), session.accept_uni())
+            .await
+            .expect("accept hung")
+            .unwrap();
+        assert!(matches!(
+            recv.read_chunk(1).await,
+            Err(Error::StreamReset(_))
+        ));
+        drop(recv);
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::MaxStreamsUni(2)
+        ));
+
+        // A repeat gives nothing more back.
+        deliver(&peer, reset);
+        assert!(timeout(Duration::from_millis(50), wire.recv())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_sending_can_be_the_first_frame_of_a_bidi_stream() {
+        let (session, peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+
+        let id = StreamId::new(0, StreamDir::Bi, true);
+        let code = VarInt::from(7u32);
+        deliver(&peer, StopSending { id, code });
+        assert!(matches!(next_frame(&mut wire).await, Frame::ResetStream(_)));
+
+        let accept = timeout(Duration::from_secs(1), session.accept_bi()).await;
+        let (mut send, mut recv) = accept.expect("accept hung").unwrap();
+        assert!(matches!(send.write(b"x").await, Err(Error::StreamStop(c)) if c == code));
+
+        // The data it overtook still arrives.
+        let data = Stream {
+            id,
+            data: Bytes::from_static(b"late"),
+            fin: true,
+        };
+        deliver(&peer, data);
+        let read = recv.read_chunk(usize::MAX).await.unwrap();
+        assert_eq!(read.as_deref(), Some(&b"late"[..]));
+    }
+
+    #[tokio::test]
+    async fn peer_close_reason_survives_failed_sends() {
+        // The first send to fail: the transport parameters, then a STREAM frame.
+        for params_sent in [false, true] {
+            let (session, peer, mut wire) = connect(1 << 20);
+            if params_sent {
+                next_frame(&mut wire).await;
+            }
+            drop(wire); // the peer stops reading
+            let mut send = session.open_uni().await.unwrap();
+            if params_sent {
+                send.write(b"x").await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let close = ConnectionClose {
+                code: VarInt::from(7u32),
+                reason: "bye".to_string(),
+            };
+            peer.send(Frame::from(close).encode(Version::QMux00).unwrap())
+                .expect("session ended at once");
+
+            let err = closed(&session).await;
+            assert!(matches!(err, Error::ConnectionClosed { .. }), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_frames_do_not_postpone_teardown() {
+        /// Always has another frame, up to `left`.
+        struct Flood {
+            left: Arc<std::sync::atomic::AtomicUsize>,
+            sent: mpsc::UnboundedSender<Bytes>,
+        }
+        impl Transport for Flood {
+            async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+                self.sent.send(data).map_err(|_| Error::Closed)
+            }
+            async fn recv(&mut self) -> Result<Bytes, Error> {
+                use std::sync::atomic::Ordering::SeqCst;
+                // Only `run()` calls this, so load and store cannot race.
+                match self.left.load(SeqCst) {
+                    0 => std::future::pending::<()>().await,
+                    n => self.left.store(n - 1, SeqCst),
+                }
+                Frame::DataBlocked(0).encode(Version::QMux00)
+            }
+            /// Fails, so that nothing is read and discarded after the CONNECTION_CLOSE.
+            async fn close(&mut self) -> Result<(), Error> {
+                Err(Error::Closed)
+            }
+        }
+
+        let left = Arc::new(std::sync::atomic::AtomicUsize::new(100));
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let flood = Flood {
+            left: left.clone(),
+            sent,
+        };
+        let session = Session::connect(flood, Config::new(Version::QMux00, None));
+        // Before `run()` has started.
+        session.close(7, "bye");
+        assert!(session.accept_uni().await.is_err()); // teardown is done
+
+        assert_eq!(left.load(std::sync::atomic::Ordering::SeqCst), 100);
+        next_frame(&mut wire).await; // transport parameters
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::ConnectionClose(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn data_queued_before_close_is_sent_ahead_of_it() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"first").await.unwrap();
+        next_frame(&mut wire).await;
+
+        send.write(b"last").await.unwrap();
+        send.finish().unwrap();
+        session.close(7, "bye");
+
+        assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.data == "last"));
+        assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.fin));
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::ConnectionClose(_)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_close_is_the_last_frame() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        let mut send = session.open_uni().await.unwrap();
+        next_frame(&mut wire).await; // transport parameters
+
+        session.close(1, "first");
+        session.close(2, "second");
+        send.reset(7);
+
+        assert!(matches!(next_frame(&mut wire).await, Frame::ResetStream(_)));
+        assert!(
+            matches!(next_frame(&mut wire).await, Frame::ConnectionClose(c) if c.reason == "first")
+        );
+        // The peer does not close. It may still be reading, so the transport stays for `TEARDOWN_LIMIT`.
+        let early = timeout(TEARDOWN_LIMIT / 2, wire.recv()).await;
+        assert!(early.is_err(), "transport dropped early");
+        let end = timeout(TEARDOWN_LIMIT, wire.recv()).await;
+        assert!(end.expect("transport not dropped").is_none());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_after_the_peers_close() {
+        let (session, peer, mut wire) = connect(1 << 20);
+        let mut send = session.open_uni().await.unwrap();
+        next_frame(&mut wire).await; // transport parameters
+
+        send.write(b"unsent").await.unwrap();
+        let (code, reason) = (VarInt::from(7u32), "bye".to_string());
+        deliver(&peer, ConnectionClose { code, reason });
+        drop(peer);
+
+        let end = timeout(Duration::from_secs(1), wire.recv()).await;
+        assert!(end.expect("transport not dropped").is_none());
+        let end = closed(&session).await;
+        assert!(matches!(end, Error::ConnectionClosed { reason, .. } if reason == "bye"));
+    }
+
+    /// Each send waits for a permit from the test.
+    struct Gated {
+        pipe: Pipe,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Transport for Gated {
+        async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+            self.gate.acquire().await.unwrap().forget();
+            self.pipe.send(data).await
+        }
+
+        async fn recv(&mut self) -> Result<Bytes, Error> {
+            self.pipe.recv().await
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_held_behind_data_is_sent_before_the_close() {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let gated = Gated {
+            pipe: Pipe { inbound, sent },
+            gate: gate.clone(),
+        };
+        let session = Session::connect(gated, Config::new(Version::QMux00, None));
+        next_frame(&mut wire).await; // transport parameters
+        let params = TransportParams {
+            initial_max_data: 1 << 20,
+            initial_max_streams_uni: 1,
+            initial_max_stream_data_uni: 1 << 20,
+            ..Default::default()
+        };
+        deliver(&peer, Frame::TransportParameters(params));
+
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"first").await.unwrap();
+        send.write(b"second").await.unwrap();
+        send.reset(7);
+        // `run()` holds the reset and waits in the send of "first".
+        while session.outbound.capacity() < 7 {
+            tokio::task::yield_now().await;
+        }
+        session.close(7, "bye");
+        gate.add_permits(4);
+
+        for data in ["first", "second"] {
+            assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.data == data));
+        }
+        assert!(matches!(next_frame(&mut wire).await, Frame::ResetStream(_)));
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::ConnectionClose(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_fin_that_finds_the_queue_full_follows_the_data() {
+        for close in [false, true] {
+            let (session, _peer, mut wire) = connect(1 << 20);
+            next_frame(&mut wire).await; // transport parameters
+            let mut send = session.open_uni().await.unwrap();
+
+            // `run()` cannot send any of this before the test waits for a frame.
+            while session.outbound.capacity() > 0 {
+                send.write(b"x").await.unwrap();
+            }
+            send.finish().unwrap();
+            if close {
+                session.close(7, "bye");
+            }
+
+            for _ in 0..session.outbound.max_capacity() {
+                assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if !s.fin));
+            }
+            assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.fin));
+            if close {
+                assert!(matches!(
+                    next_frame(&mut wire).await,
+                    Frame::ConnectionClose(_)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fin_is_not_sent_without_the_data_before_it() {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let gated = Gated {
+            pipe: Pipe { inbound, sent },
+            gate: gate.clone(),
+        };
+        let session = Session::connect(gated, Config::new(Version::QMux00, None));
+        let params = TransportParams {
+            initial_max_data: 1 << 20,
+            initial_max_streams_uni: 1,
+            initial_max_stream_data_uni: 1 << 20,
+            ..Default::default()
+        };
+        deliver(&peer, Frame::TransportParameters(params));
+
+        let mut send = session.open_uni().await.unwrap();
+        while session.outbound.capacity() > 0 {
+            send.write(b"x").await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        session.close(7, "bye");
+        // These take the slots that the teardown frees, and it sends only what it found queued.
+        let late = tokio::spawn(async move {
+            for _ in 0..4 {
+                send.write(b"x").await.unwrap();
+            }
+            send.finish().unwrap();
+        });
+        while !late.is_finished() {
+            gate.add_permits(1);
+            tokio::task::yield_now().await;
+        }
+        late.await.unwrap();
+        gate.add_permits(100);
+
+        loop {
+            match next_frame(&mut wire).await {
+                Frame::Stream(stream) => assert!(!stream.fin, "the end, but not all the data"),
+                Frame::ConnectionClose(_) => break,
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_send_does_not_hold_up_a_closed_session() {
+        let (_peer, inbound) = mpsc::unbounded_channel();
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let gated = Gated {
+            pipe: Pipe { inbound, sent },
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let session = Session::connect(gated, Config::new(Version::QMux00, None));
+        session.close(7, "bye");
+
+        let accept = timeout(TEARDOWN_TIMEOUT * 2, session.accept_uni()).await;
+        assert!(accept.expect("teardown hung").is_err());
+        assert!(wire.recv().await.is_none(), "transport not dropped");
+    }
+
+    /// Each send takes 4 s, which is slow but not stuck.
+    struct Slow {
+        pipe: Pipe,
+        closes: mpsc::UnboundedSender<()>,
+    }
+
+    impl Transport for Slow {
+        async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            self.pipe.send(data).await
+        }
+
+        async fn recv(&mut self) -> Result<Bytes, Error> {
+            self.pipe.recv().await
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            self.closes.send(()).ok();
+            Ok(())
+        }
+    }
+
+    fn slow_session() -> (
+        Session,
+        mpsc::UnboundedSender<Bytes>,
+        mpsc::UnboundedReceiver<Bytes>,
+        mpsc::UnboundedReceiver<()>,
+    ) {
+        let (peer, inbound) = mpsc::unbounded_channel();
+        let (sent, wire) = mpsc::unbounded_channel();
+        let (closes, closed) = mpsc::unbounded_channel();
+        let pipe = Pipe { inbound, sent };
+        let session = Session::connect(Slow { pipe, closes }, Config::new(Version::QMux00, None));
+        (session, peer, wire, closed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_gets_everything_and_then_the_close() {
+        let (session, _peer, mut wire, mut closed) = slow_session();
+        for limit in 0..8 {
+            let frame = Frame::DataBlocked(limit);
+            session.outbound.send(frame).await.unwrap();
+        }
+        session.close(7, "bye");
+
+        let mut frames = Vec::new();
+        while let Some(data) = timeout(TEARDOWN_LIMIT * 2, wire.recv())
+            .await
+            .expect("transport not dropped")
+        {
+            frames.push(Frame::decode(data, Version::QMux00).unwrap().unwrap());
+        }
+        assert_eq!(frames.len(), 10); // the transport parameters came first
+        assert!(matches!(&frames[9], Frame::ConnectionClose(c) if c.reason == "bye"));
+        assert!(closed.recv().await.is_some(), "transport not closed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_cannot_postpone_the_end_for_good() {
+        let (session, _peer, _wire, mut closed) = slow_session();
+        for limit in 0..100 {
+            let frame = Frame::DataBlocked(limit);
+            session.outbound_priority.send(frame).unwrap();
+        }
+        session.close(7, "bye");
+
+        let accept = timeout(TEARDOWN_LIMIT + TEARDOWN_TIMEOUT, session.accept_uni()).await;
+        assert!(accept.expect("teardown hung").is_err());
+        // The last send was cut off, so nothing may follow it.
+        assert!(closed.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn streams_the_app_does_not_accept_hold_up_nothing_else() {
+        // The older wire has no stream limit.
+        for (version, count) in [(Version::QMux00, 3000), (Version::WebTransport, 1100)] {
+            let (peer, inbound) = mpsc::unbounded_channel();
+            let (sent, mut wire) = mpsc::unbounded_channel();
+            let mut config = Config::new(version, None);
+            if version == Version::QMux00 {
+                config.max_streams_uni = count;
+            }
+            let session = Session::connect(Pipe { inbound, sent }, config);
+            let deliver = |frame: Frame| peer.send(frame.encode(version).unwrap()).unwrap();
+
+            for index in 0..count {
+                deliver(uni(index, "", true).into());
+            }
+            if version == Version::QMux00 {
+                deliver(Frame::TransportParameters(TransportParams {
+                    initial_max_data: 1,
+                    initial_max_streams_uni: 1,
+                    initial_max_stream_data_uni: 1,
+                    ..Default::default()
+                }));
+            }
+            let wait = Duration::from_secs(1);
+            let open = timeout(wait, session.open_uni()).await;
+            let mut send = open.expect("open hung").unwrap();
+            send.write(b"x").await.unwrap();
+            let sent = async { while !wire.recv().await.unwrap().ends_with(b"x") {} };
+            timeout(wait, sent).await.expect("nothing is sent");
+
+            for index in 0..count {
+                let recv = timeout(wait, session.accept_uni()).await;
+                assert_eq!(recv.expect("stream lost").unwrap().id.index(), index);
+            }
+        }
+    }
+
     fn uni(index: u64, data: &'static str, fin: bool) -> Stream {
         Stream {
             id: StreamId::new(index, StreamDir::Uni, true),
@@ -1988,19 +2565,168 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_frames_are_not_queued() {
-        let (session, peer, _wire) = connect(0);
+    async fn a_stopped_stream_drops_its_unread_data() {
+        let (_peer, inbound) = mpsc::unbounded_channel();
+        let (sent, _wire) = mpsc::unbounded_channel();
+        let config = Config::new(Version::QMux00, None);
+        let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
 
-        for _ in 0..4 {
-            deliver(&peer, uni(0, "", false));
+        backend.recv_frame(uni(0, "a", false).into()).await.unwrap();
+        session.accept_uni().await.unwrap().stop(7);
+        let stop = backend.outbound_priority.1.try_recv().unwrap();
+        backend.send_frame(stop).await.unwrap();
+
+        let recv = backend.recv_streams.values().next().unwrap();
+        assert!(recv.queued.lock().unwrap().pieces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unread_data_returns_the_connection_window() {
+        let (_peer, inbound) = mpsc::unbounded_channel();
+        let (sent, _wire) = mpsc::unbounded_channel();
+        let mut config = Config::new(Version::QMux00, None);
+        config.max_data = 8;
+        let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
+        backend.open_bi_credit.increase_max(1);
+        let max_data = |backend: &mut SessionState<Pipe>| loop {
+            match backend.outbound_priority.1.try_recv().expect("no MAX_DATA") {
+                Frame::MaxData(max) => break max,
+                _ => continue,
+            }
+        };
+
+        // Finished, then dropped unread.
+        backend
+            .recv_frame(uni(0, "123456", true).into())
+            .await
+            .unwrap();
+        let mut recv = session.accept_uni().await.unwrap();
+        recv.closed().await.unwrap();
+        drop(recv);
+        assert_eq!(max_data(&mut backend), 14);
+
+        // Reset, and seen through `closed()` rather than a read.
+        backend
+            .recv_frame(uni(1, "1234567", false).into())
+            .await
+            .unwrap();
+        let reset = ResetStream {
+            id: StreamId::new(1, StreamDir::Uni, true),
+            code: VarInt::from(0u32),
+            final_size: 7,
+        };
+        backend.recv_frame(reset.into()).await.unwrap();
+        let mut recv = session.accept_uni().await.unwrap();
+        assert!(recv.closed().await.is_err());
+        assert_eq!(max_data(&mut backend), 21);
+
+        // Our own stream, stopped with data queued, then more before STOP_SENDING is sent.
+        let (_send, mut recv) = session.open_bi().await.unwrap();
+        backend.register_pending();
+        let data = |data: &'static str| Stream {
+            id: StreamId::new(0, StreamDir::Bi, false),
+            data: Bytes::from_static(data.as_bytes()),
+            fin: false,
+        };
+        backend.recv_frame(data("12345678").into()).await.unwrap();
+        recv.stop(7);
+        assert_eq!(max_data(&mut backend), 29);
+        backend.recv_frame(data("12345678").into()).await.unwrap();
+        assert_eq!(max_data(&mut backend), 37);
+    }
+
+    #[tokio::test]
+    async fn a_read_chunk_is_at_most_one_frame_long() {
+        let (session, peer, _wire) = connect(0);
+        for fin in [false, false, true] {
+            let mut frame = uni(0, "", fin);
+            frame.data = Bytes::from(vec![7; 10_000]);
+            deliver(&peer, frame);
         }
-        deliver(&peer, uni(0, "", true));
         deliver(&peer, uni(1, "", true));
 
-        let first = session.accept_uni().await.unwrap();
+        let mut first = session.accept_uni().await.unwrap();
+        session.accept_uni().await.unwrap();
+
+        let mut total = 0;
+        while let Some(chunk) = first.read_chunk(usize::MAX).await.unwrap() {
+            assert!(chunk.len() <= MAX_FRAME_PAYLOAD);
+            total += chunk.len();
+        }
+        assert_eq!(total, 30_000);
+    }
+
+    #[tokio::test]
+    async fn a_full_read_buf_is_not_the_end_of_the_stream() {
+        let (session, peer, _wire) = connect(0);
+        deliver(&peer, uni(0, "a", true));
+        let mut recv = session.accept_uni().await.unwrap();
+        assert_eq!(recv.read(&mut []).await.unwrap(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_read_after_stop_is_not_the_end_of_the_stream() {
+        let (session, peer, _wire) = connect(0);
+        // More than one piece.
+        for fin in [false, true] {
+            let mut frame = uni(0, "", fin);
+            frame.data = Bytes::from(vec![7; 10_000]);
+            deliver(&peer, frame);
+        }
+        deliver(&peer, uni(1, "", true));
+
+        let mut recv = session.accept_uni().await.unwrap();
         // Once this one arrives, everything before it has been handled.
         session.accept_uni().await.unwrap();
-        // The frame that opened the stream, and the FIN.
-        assert_eq!(first.inbound_data.len(), 2);
+
+        recv.read_chunk(1).await.unwrap();
+        recv.stop(7);
+        assert!(matches!(
+            recv.read_chunk(1).await,
+            Err(Error::StreamStop(_))
+        ));
+        assert!(matches!(
+            recv.read(&mut [0]).await,
+            Err(Error::StreamStop(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn small_frames_share_one_buffer() {
+        let (session, peer, _wire) = connect(0);
+
+        for data in ["a", "", "b", "c"] {
+            deliver(&peer, uni(0, data, false));
+        }
+        deliver(&peer, uni(0, "d", true));
+        deliver(&peer, uni(1, "", true));
+
+        let mut first = session.accept_uni().await.unwrap();
+        // Once this one arrives, everything before it has been handled.
+        session.accept_uni().await.unwrap();
+
+        // Waiting for the end of the stream must not take the unread data.
+        first.closed().await.unwrap();
+        let data = first.read_chunk(usize::MAX).await.unwrap();
+        assert_eq!(data.as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(first.read_chunk(usize::MAX).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn queued_data_does_not_hold_the_receive_buffer() {
+        for version in [Version::QMux00, Version::WebTransport] {
+            let (peer, inbound) = mpsc::unbounded_channel();
+            let (sent, _wire) = mpsc::unbounded_channel();
+            let session = Session::connect(Pipe { inbound, sent }, Config::new(version, None));
+
+            let frame: Frame = uni(0, "x", true).into();
+            let wire = frame.encode(version).unwrap();
+            peer.send(wire.clone()).unwrap();
+
+            let mut recv = session.accept_uni().await.unwrap();
+            let data = recv.read_chunk(usize::MAX).await.unwrap().unwrap();
+            assert_eq!(&data[..], b"x");
+            assert!(!wire.as_ptr_range().contains(&data.as_ptr()), "{version:?}");
+        }
     }
 }
