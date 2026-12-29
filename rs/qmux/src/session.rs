@@ -723,6 +723,8 @@ impl Session {
             let mut closed = backend.closed.subscribe();
             let sent = backend.sent.clone();
             let err = tokio::select! {
+                // First: after the process stood still, the time is over although the peer was reading.
+                biased;
                 result = backend.run() => result.err().unwrap_or(Error::Closed),
                 // `run()` does not see the close while a peer that stopped reading holds up a send.
                 _ = async {
@@ -2418,7 +2420,7 @@ mod tests {
         assert!(wire.recv().await.is_none(), "transport not dropped");
     }
 
-    /// Each send takes 4 s, which is slow but not stuck.
+    /// Each send ends just when the time for it is over, as after a standstill of the process.
     struct Slow {
         pipe: Pipe,
         closes: mpsc::UnboundedSender<()>,
@@ -2426,7 +2428,7 @@ mod tests {
 
     impl Transport for Slow {
         async fn send(&mut self, data: Bytes) -> Result<(), Error> {
-            tokio::time::sleep(Duration::from_secs(4)).await;
+            tokio::time::sleep(TEARDOWN_TIMEOUT).await;
             self.pipe.send(data).await
         }
 
