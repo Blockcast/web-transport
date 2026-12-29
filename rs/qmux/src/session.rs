@@ -12,7 +12,7 @@ use crate::{
     TransportParams, Version, MAX_FRAME_PAYLOAD,
 };
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::time::timeout;
 use web_transport_proto::VarInt;
 use web_transport_trait as generic;
@@ -165,7 +165,13 @@ impl<T: Transport> SessionState<T> {
                     }
                     return Err(err);
                 }
-                result = self.transport.recv() => {
+                // Not without room for a stream it may open: waiting for the app there would hold up
+                // everything else.
+                result = async {
+                    self.accept_uni.reserve().await.ok();
+                    self.accept_bi.reserve().await.ok();
+                    self.transport.recv().await
+                } => {
                     let data = result?;
                     if let Some(frame) = Frame::decode(data, self.config.version)? {
                         self.recv_frame(frame).await?;
@@ -323,7 +329,7 @@ impl<T: Transport> SessionState<T> {
     /// Open a peer's stream and hand it to the app, unless it has been seen before.
     ///
     /// STREAM, RESET_STREAM and STOP_SENDING can each be the first frame to name it.
-    async fn open_peer_stream(&mut self, id: StreamId) -> Result<(), Error> {
+    fn open_peer_stream(&mut self, id: StreamId) -> Result<(), Error> {
         if self.is_server == id.server_initiated() || self.recv_streams.contains_key(&id) {
             return Ok(());
         }
@@ -398,8 +404,7 @@ impl<T: Transport> SessionState<T> {
         match id.dir() {
             StreamDir::Uni => {
                 self.accept_uni
-                    .send(recv_frontend)
-                    .await
+                    .try_send(recv_frontend)
                     .map_err(|_| Error::Closed)?;
             }
             StreamDir::Bi => {
@@ -436,8 +441,7 @@ impl<T: Transport> SessionState<T> {
 
                 self.send_streams.insert(id, send_backend);
                 self.accept_bi
-                    .send((send_frontend, recv_frontend))
-                    .await
+                    .try_send((send_frontend, recv_frontend))
                     .map_err(|_| Error::Closed)?;
             }
         };
@@ -466,7 +470,7 @@ impl<T: Transport> SessionState<T> {
                     return Err(Error::FlowControlError);
                 }
 
-                self.open_peer_stream(stream.id).await?;
+                self.open_peer_stream(stream.id)?;
 
                 let hash_map::Entry::Occupied(e) = self.recv_streams.entry(stream.id) else {
                     // Already closed, ignore it.
@@ -490,7 +494,7 @@ impl<T: Transport> SessionState<T> {
 
                 // It can be the only frame of a stream, which still uses up a stream slot.
                 if self.config.version == Version::QMux00 {
-                    self.open_peer_stream(reset.id).await?;
+                    self.open_peer_stream(reset.id)?;
                 }
 
                 if let Some(recv) = self.recv_streams.remove(&reset.id) {
@@ -504,7 +508,7 @@ impl<T: Transport> SessionState<T> {
 
                 // It can overtake the first STREAM frame of the peer's bidi stream.
                 if self.config.version == Version::QMux00 && stop.id.dir() == StreamDir::Bi {
-                    self.open_peer_stream(stop.id).await?;
+                    self.open_peer_stream(stop.id)?;
                 }
 
                 // Answer now, as QUIC does: the peer holds the stream slot until it gets
@@ -617,8 +621,10 @@ impl Session {
         let version = config.version;
         let our_params = config.to_transport_params();
 
-        let (accept_bi_tx, accept_bi_rx) = mpsc::channel(1024);
-        let (accept_uni_tx, accept_uni_rx) = mpsc::channel(1024);
+        // A stream counts against its limit while it waits here, so on qmux-00 one place stays free.
+        let queue = |limit: u64| limit.clamp(1023, Semaphore::MAX_PERMITS as u64 - 1) as usize + 1;
+        let (accept_bi_tx, accept_bi_rx) = mpsc::channel(queue(config.max_streams_bidi));
+        let (accept_uni_tx, accept_uni_rx) = mpsc::channel(queue(config.max_streams_uni));
 
         let (create_uni_tx, create_uni_rx) = mpsc::channel(8);
         let (create_bi_tx, create_bi_rx) = mpsc::channel(8);
@@ -2479,6 +2485,42 @@ mod tests {
         assert!(accept.expect("teardown hung").is_err());
         // The last send was cut off, so nothing may follow it.
         assert!(closed.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn streams_the_app_does_not_accept_hold_up_nothing_else() {
+        // The older wire has no stream limit.
+        for (version, count) in [(Version::QMux00, 3000), (Version::WebTransport, 1100)] {
+            let (peer, inbound) = mpsc::unbounded_channel();
+            let (sent, mut wire) = mpsc::unbounded_channel();
+            let mut config = Config::new(version, None);
+            config.max_streams_uni = count;
+            let session = Session::connect(Pipe { inbound, sent }, config);
+            let deliver = |frame: Frame| peer.send(frame.encode(version).unwrap()).unwrap();
+
+            for index in 0..count {
+                deliver(uni(index, "", true).into());
+            }
+            if version == Version::QMux00 {
+                deliver(Frame::TransportParameters(TransportParams {
+                    initial_max_data: 1,
+                    initial_max_streams_uni: 1,
+                    initial_max_stream_data_uni: 1,
+                    ..Default::default()
+                }));
+            }
+            let wait = Duration::from_secs(1);
+            let open = timeout(wait, session.open_uni()).await;
+            let mut send = open.expect("open hung").unwrap();
+            send.write(b"x").await.unwrap();
+            let sent = async { while !wire.recv().await.unwrap().ends_with(b"x") {} };
+            timeout(wait, sent).await.expect("nothing is sent");
+
+            for index in 0..count {
+                let recv = timeout(wait, session.accept_uni()).await;
+                assert_eq!(recv.expect("stream lost").unwrap().id.index(), index);
+            }
+        }
     }
 
     fn uni(index: u64, data: &'static str, fin: bool) -> Stream {
