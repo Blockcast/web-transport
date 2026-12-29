@@ -278,11 +278,14 @@ test("STOP_SENDING can be the first frame of a bidi stream", async () => {
 	expect(new TextDecoder().decode(chunk)).toBe("late");
 });
 
+// Bun has no abort signal before 1.4, and abort() then waits for the write.
+const testAbort = test.if("signal" in WritableStreamDefaultController.prototype);
+
 for (const [limit, maxData] of [
 	["stream", 1_000_000n],
 	["connection", 4n],
 ] as const) {
-	test(`abort() ends a write waiting for ${limit} credit`, async () => {
+	testAbort(`abort() ends a write waiting for ${limit} credit`, async () => {
 		const session = new Session("https://example.test");
 		const ws = FakeSocket.last;
 		ws.open(maxData);
@@ -373,6 +376,16 @@ for (const violation of ["stream limit", "local close"]) {
 		await expect(session.createBidirectionalStream()).rejects.toThrow("Connection closed");
 	});
 }
+
+test("abort() of an idle stream sends RESET_STREAM once", async () => {
+	const session = new Session("https://example.test");
+	const ws = FakeSocket.last;
+	ws.open();
+	const writer = (await session.createUnidirectionalStream()).getWriter();
+	await writer.abort();
+	expect(ws.sent.map((frame) => frame.type)).toEqual(["transport_parameters", "reset_stream"]);
+	session.close();
+});
 
 test("abort() right after close() sends nothing after the FIN", async () => {
 	const session = new Session("https://example.test");

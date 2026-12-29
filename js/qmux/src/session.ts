@@ -653,16 +653,19 @@ export default class Session implements WebTransport {
 	#createSendStream(id: Stream.Id): WritableStream<Uint8Array> {
 		const streamId = id.value.value;
 		const cancel = new AbortController();
+		const abort = (reason: unknown) => {
+			if (!this.#sendStreams.has(streamId)) return;
+			console.warn("abort", reason);
+			this.#resetSendStream(id, VarInt.from(0), reason);
+		};
 
 		return new WritableStream<Uint8Array>({
 			start: (controller) => {
 				this.#sendStreams.set(streamId, { controller, cancel });
-				// Not in the sink's abort(), which waits for a write in flight: that may wait for credit.
-				controller.signal.addEventListener("abort", () => {
-					console.warn("abort", controller.signal.reason);
-					this.#resetSendStream(id, VarInt.from(0), controller.signal.reason);
-				});
+				// The sink's abort() waits for a write in flight, which may wait for credit. Bun has no signal before 1.4.
+				controller.signal?.addEventListener("abort", () => abort(controller.signal.reason));
 			},
+			abort,
 			write: async (chunk) => {
 				await Promise.race([this.#sendStreamData(id, chunk, cancel.signal), this.closed]);
 			},
