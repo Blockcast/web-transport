@@ -1232,6 +1232,9 @@ impl generic::SendStream for SendStream {
 
         match self.inbound_stopped.recv().await {
             Some(stop) => Err(self.recv_stop(stop.code)),
+            // The session retires the send state once the FIN is on the wire; with the
+            // session still open that is the clean end, not a closed session.
+            None if self.fin && !self.outbound.is_closed() => Ok(()),
             None => Err(Error::Closed),
         }
     }
@@ -2018,6 +2021,36 @@ mod tests {
         // Both hand back the next index: the dropped opens left no gap and took no credit.
         assert_eq!(session.open_uni_credit.try_claim_index().unwrap(), Some(8));
         assert_eq!(session.open_bi_credit.try_claim_index().unwrap(), Some(8));
+    }
+
+    #[tokio::test]
+    async fn closed_is_ok_after_the_fin_went_out() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"x").await.unwrap();
+        send.finish().unwrap();
+        next_frame(&mut wire).await; // data
+        next_frame(&mut wire).await; // FIN
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), send.closed())
+            .await
+            .expect("closed() must resolve once the FIN is sent");
+        assert!(res.is_ok(), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn closed_is_an_error_when_the_session_ends_after_finish() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut send = session.open_uni().await.unwrap();
+        send.write(b"x").await.unwrap();
+        send.finish().unwrap();
+        // Ends the session; the arm in closed() relies on field drop order to tell this apart.
+        session.close(7, "bye");
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), send.closed())
+            .await
+            .expect("closed() must resolve once the session ended");
+        assert!(res.is_err(), "{res:?}");
     }
 
     #[tokio::test]
