@@ -621,6 +621,8 @@ export default class Session implements WebTransport {
 	}
 
 	#handleResetStream(frame: Frame.ResetStream) {
+		if (!frame.id.canRecv(this.#isServer)) throw new Error("Invalid stream ID direction");
+
 		const streamId = frame.id.value.value;
 		// It can be the only frame of a stream, which still uses up a stream slot.
 		if (this.#version === "qmux-00") this.#openPeerStream(frame.id);
@@ -640,6 +642,8 @@ export default class Session implements WebTransport {
 	}
 
 	#handleStopSending(frame: Frame.StopSending) {
+		if (!frame.id.canSend(this.#isServer)) throw new Error("Invalid stream ID direction");
+
 		// It can overtake the first STREAM frame of the peer's bidi stream.
 		if (this.#version === "qmux-00" && frame.id.dir === Stream.Dir.Bi) this.#openPeerStream(frame.id);
 

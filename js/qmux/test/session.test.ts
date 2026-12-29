@@ -402,13 +402,23 @@ test("abort() right after close() sends nothing after the FIN", async () => {
 	session.close();
 });
 
-test("a STREAM frame on a stream only we can send on ends the session", () => {
-	new Session("https://example.test");
-	const ws = FakeSocket.last;
-	ws.open();
-	ws.receive(0n, "a", false, Stream.Dir.Uni, false);
-	expect(ws.sent.at(-1)?.type).toBe("connection_close");
-});
+for (const version of ["qmux-00", "webtransport"] as const) {
+	for (const type of ["stream", "reset_stream", "stop_sending"] as const) {
+		test(`${type} on a stream of the wrong direction ends the session (${version})`, async () => {
+			const session = version === "qmux-00" ? new Session("https://example.test") : legacySession();
+			const ws = FakeSocket.last;
+			if (version === "qmux-00") ws.open();
+			await session.createUnidirectionalStream();
+
+			// Only we can send on our own uni stream, and only the peer on its own.
+			const id = Stream.Id.create(0n, Stream.Dir.Uni, type === "stop_sending");
+			const code = VarInt.from(7);
+			ws.deliver(type === "stream" ? { type, id, data: new Uint8Array(1), fin: false } : { type, id, code });
+			expect(ws.sent.at(-1)?.type).toBe("connection_close");
+			expect((await session.closed).closeCode).toBe(1002);
+		});
+	}
+}
 
 test("a write or close that waits when the session closes is rejected", async () => {
 	const session = new Session("https://example.test");
