@@ -65,6 +65,18 @@ fn set_closed(closed: &watch::Sender<Option<Error>>, err: Error) {
     });
 }
 
+/// Fails once the session is closed. Otherwise a `close()` waits until the guard is dropped: a stream
+/// or frame queued after it might be lost.
+fn still_open(
+    closed: &watch::Sender<Option<Error>>,
+) -> Result<watch::Ref<'_, Option<Error>>, Error> {
+    let closed = closed.borrow();
+    if closed.is_some() {
+        return Err(Error::Closed);
+    }
+    Ok(closed)
+}
+
 /// Which of the peer's stream indices have been used.
 ///
 /// Stays within the stream limit, because an unused index gives no credit back.
@@ -158,6 +170,7 @@ impl<T: Transport> SessionState<T> {
                 biased;
                 // First, so that no run of frames, either way, can postpone teardown.
                 _ = async { closed.wait_for(|err| err.is_some()).await.ok(); } => {
+                    self.release_app();
                     self.flush().await?;
                     let err = closed.borrow().clone().unwrap_or(Error::Closed);
                     if let Error::ConnectionClosed { code, reason } = err.clone() {
@@ -270,23 +283,39 @@ impl<T: Transport> SessionState<T> {
         Ok(())
     }
 
-    /// Send what was queued when the session closed, and nothing queued later, so that teardown is
-    /// not postponed.
+    /// End every call of the app that waits, and queue nothing more. `closed` is set, so no open,
+    /// write or FIN succeeds any more.
+    fn release_app(&mut self) {
+        self.outbound_priority.1.close();
+        self.outbound.1.close();
+        self.create_uni.close();
+        self.create_bi.close();
+
+        self.register_pending();
+        self.open_bi_credit.close();
+        self.open_uni_credit.close();
+        self.conn_send_credit.close();
+        self.conn_recv_credit.close();
+        for send in self.send_streams.values_mut() {
+            send.close_credit();
+            send.inbound_stopped = mpsc::unbounded_channel().0;
+        }
+        // The app still gets what has arrived, and then an error.
+        self.recv_streams.clear();
+        self.accept_bi = mpsc::channel(1).0;
+        self.accept_uni = mpsc::channel(1).0;
+    }
+
+    /// Send what was queued when the session closed.
     async fn flush(&mut self) -> Result<(), Error> {
-        // Counted before the data: a FIN counted here has all its data counted below.
-        let priority = self.outbound_priority.1.len();
-        for _ in 0..self.outbound.1.len() {
-            if let Ok(frame) = self.outbound.1.try_recv() {
-                self.send_frame(frame).await?;
-            }
+        while let Ok(frame) = self.outbound.1.try_recv() {
+            self.send_frame(frame).await?;
         }
         while let Some((_, frame)) = self.held.pop_front() {
             self.send_frame(frame).await?;
         }
-        for _ in 0..priority {
-            if let Ok(frame) = self.outbound_priority.1.try_recv() {
-                self.send_frame(frame).await?;
-            }
+        while let Ok(frame) = self.outbound_priority.1.try_recv() {
+            self.send_frame(frame).await?;
         }
         Ok(())
     }
@@ -428,6 +457,7 @@ impl<T: Transport> SessionState<T> {
                     outbound: self.outbound.0.clone(),
                     outbound_priority: self.outbound_priority.0.clone(),
                     inbound_stopped: rx,
+                    session_closed: self.closed.clone(),
                     offset: 0,
                     closed: None,
                     fin: false,
@@ -727,55 +757,36 @@ impl Session {
                 // `run()` does not see the close while a peer that stopped reading holds up a send.
                 _ = async {
                     closed.wait_for(|err| err.is_some()).await.ok();
+                    // Second by second: when the process stood still, a timer is over before the
+                    // socket reports that the peer has read.
                     let sending = async {
-                        while timeout(TEARDOWN_TIMEOUT, sent.notified()).await.is_ok() {}
+                        let mut idle = 0;
+                        while idle < TEARDOWN_TIMEOUT.as_secs() {
+                            let send = timeout(Duration::from_secs(1), sent.notified()).await;
+                            idle = if send.is_ok() { 0 } else { idle + 1 };
+                        }
                     };
                     timeout(TEARDOWN_LIMIT, sending).await.ok();
                 } => Error::Closed,
             };
-            // Close all credits so blocked claim()/available() calls unblock
-            backend.open_bi_credit.close();
-            backend.open_uni_credit.close();
-            backend.conn_send_credit.close();
-            backend.conn_recv_credit.close();
-            for send in backend.send_streams.values() {
-                send.close_credit();
-            }
             // Otherwise the last send may have been cut off inside a frame, and nothing can follow that.
             let graceful = matches!(err, Error::ConnectionClosed { .. });
             set_closed(&backend.closed, err);
+            backend.release_app();
 
-            // Streams run() never registered have waiting writers too. Drain them last:
-            // recv() waits for every reserved send, and its caller may never poll it.
-            let (mut create_uni, mut create_bi, mut transport) = {
+            let mut transport = {
                 let backend = backend; // drops every other field here
-                (backend.create_uni, backend.create_bi, backend.transport)
+                backend.transport
             };
-            create_uni.close();
-            create_bi.close();
-            tokio::join!(
-                async {
-                    while let Some((_, send)) = create_uni.recv().await {
-                        send.close_credit();
-                    }
-                },
-                async {
-                    while let Some((_, send, _)) = create_bi.recv().await {
-                        send.close_credit();
-                    }
-                },
-                // Dropping a TCP socket with unread data resets the connection, and the peer can
-                // lose what it has not read, so discard until it closes too. A window update after
-                // the drop does the same, so silence is no reason to stop.
-                async move {
-                    let shutdown = async {
-                        if graceful && transport.close().await.is_ok() {
-                            while transport.recv().await.is_ok() {}
-                        }
-                    };
-                    timeout(TEARDOWN_LIMIT, shutdown).await.ok();
-                },
-            );
+            // Dropping a TCP socket with unread data resets the connection, and the peer can lose
+            // what it has not read, so discard until it closes too. A window update after the drop
+            // does the same, so silence is no reason to stop.
+            let shutdown = async {
+                if graceful && transport.close().await.is_ok() {
+                    while transport.recv().await.is_ok() {}
+                }
+            };
+            timeout(TEARDOWN_LIMIT, shutdown).await.ok();
         });
 
         session
@@ -827,6 +838,7 @@ impl generic::Session for Session {
     async fn open_uni(&self) -> Result<Self::SendStream, Self::Error> {
         // Waits for the peer's MAX_STREAMS. No await from here until the stream is queued.
         let (index, permit) = reserve_stream(&self.open_uni_credit, &self.create_uni).await?;
+        let _open = still_open(&self.closed)?;
         let id = StreamId::new(index, StreamDir::Uni, self.is_server);
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -848,6 +860,7 @@ impl generic::Session for Session {
             outbound: self.outbound.clone(),
             outbound_priority: self.outbound_priority.clone(),
             inbound_stopped: rx,
+            session_closed: self.closed.clone(),
             offset: 0,
             closed: None,
             fin: false,
@@ -867,6 +880,7 @@ impl generic::Session for Session {
     async fn open_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Self::Error> {
         // Waits for the peer's MAX_STREAMS. No await from here until the stream is queued.
         let (index, permit) = reserve_stream(&self.open_bi_credit, &self.create_bi).await?;
+        let _open = still_open(&self.closed)?;
         let id = StreamId::new(index, StreamDir::Bi, self.is_server);
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -889,6 +903,7 @@ impl generic::Session for Session {
             outbound: self.outbound.clone(),
             outbound_priority: self.outbound_priority.clone(),
             inbound_stopped: rx,
+            session_closed: self.closed.clone(),
             offset: 0,
             closed: None,
             fin: false,
@@ -994,6 +1009,7 @@ pub struct SendStream {
     outbound: mpsc::Sender<Frame>,                   // STREAM
     outbound_priority: mpsc::UnboundedSender<Frame>, // RESET_STREAM, or FIN if `outbound` is full
     inbound_stopped: mpsc::UnboundedReceiver<StopSending>,
+    session_closed: watch::Sender<Option<Error>>,
 
     offset: u64,
     closed: Option<Error>,
@@ -1116,9 +1132,12 @@ impl SendStream {
 
             let claimed = self.try_claim_credit(desired);
             if claimed > 0 {
+                // Before the lock: the app's `Buf` may use this session.
+                let data = buf.copy_to_bytes(claimed as usize);
+                let _open = still_open(&self.session_closed)?;
                 let frame = Stream {
                     id: self.id,
-                    data: buf.copy_to_bytes(claimed as usize),
+                    data,
                     fin: false,
                 };
                 permit.send(frame.into());
@@ -1195,7 +1214,10 @@ impl generic::SendStream for SendStream {
             final_size: self.offset,
         };
 
-        self.outbound_priority.send(frame.into()).ok();
+        // After a close it would only make the peer drop data that it has not read.
+        if let Ok(_open) = still_open(&self.session_closed) {
+            self.outbound_priority.send(frame.into()).ok();
+        }
         self.closed = Some(Error::StreamReset(code));
     }
 
@@ -1215,9 +1237,11 @@ impl generic::SendStream for SendStream {
             fin: true,
         };
 
+        let _open = still_open(&self.session_closed)?;
         // Not in a new task when the queue is full: the session might end before it gets a slot.
         if let Err(e) = self.outbound.try_send(frame.into()) {
-            self.outbound_priority.send(e.into_inner()).ok();
+            let queued = self.outbound_priority.send(e.into_inner());
+            queued.map_err(|_| Error::Closed)?;
         }
 
         self.fin = true;
@@ -1793,6 +1817,7 @@ mod tests {
             outbound,
             outbound_priority,
             inbound_stopped,
+            session_closed: watch::Sender::new(None),
             offset: 0,
             closed: None,
             fin: false,
@@ -2230,14 +2255,12 @@ mod tests {
         let session = Session::connect(flood, Config::new(Version::QMux00, None));
         // Before `run()` has started.
         session.close(7, "bye");
-        assert!(session.accept_uni().await.is_err()); // teardown is done
-
-        assert_eq!(left.load(std::sync::atomic::Ordering::SeqCst), 100);
         next_frame(&mut wire).await; // transport parameters
         assert!(matches!(
             next_frame(&mut wire).await,
             Frame::ConnectionClose(_)
         ));
+        assert_eq!(left.load(std::sync::atomic::Ordering::SeqCst), 100);
     }
 
     #[tokio::test]
@@ -2266,9 +2289,9 @@ mod tests {
         let mut send = session.open_uni().await.unwrap();
         next_frame(&mut wire).await; // transport parameters
 
+        send.reset(7);
         session.close(1, "first");
         session.close(2, "second");
-        send.reset(7);
 
         assert!(matches!(next_frame(&mut wire).await, Frame::ResetStream(_)));
         assert!(
@@ -2389,7 +2412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fin_is_not_sent_without_the_data_before_it() {
+    async fn every_write_that_succeeds_is_sent_before_the_close() {
         let (peer, inbound) = mpsc::unbounded_channel();
         let (sent, mut wire) = mpsc::unbounded_channel();
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
@@ -2407,32 +2430,196 @@ mod tests {
         deliver(&peer, Frame::TransportParameters(params));
 
         let mut send = session.open_uni().await.unwrap();
+        let writer = tokio::spawn(async move {
+            let mut written = 0;
+            while let Ok(size) = send.write(b"x").await {
+                written += size;
+            }
+            assert!(matches!(send.finish(), Err(Error::Closed)));
+            written
+        });
         while session.outbound.capacity() > 0 {
-            send.write(b"x").await.unwrap();
             tokio::task::yield_now().await;
         }
         session.close(7, "bye");
-        // These take the slots that the teardown frees, and it sends only what it found queued.
-        let late = tokio::spawn(async move {
-            for _ in 0..4 {
-                send.write(b"x").await.unwrap();
-            }
-            send.finish().unwrap();
-        });
-        while !late.is_finished() {
-            gate.add_permits(1);
-            tokio::task::yield_now().await;
-        }
-        late.await.unwrap();
-        gate.add_permits(100);
 
+        let mut sent = 0;
         loop {
+            // One by one, so that the writer sees each slot that the teardown frees.
+            gate.add_permits(1);
             match next_frame(&mut wire).await {
-                Frame::Stream(stream) => assert!(!stream.fin, "the end, but not all the data"),
+                Frame::Stream(stream) => {
+                    assert!(!stream.fin, "the end, but not all the data");
+                    sent += stream.data.len();
+                    assert!(sent < 100, "the writer goes on");
+                }
                 Frame::ConnectionClose(_) => break,
                 _ => {}
             }
         }
+        assert_eq!(writer.await.unwrap(), sent);
+    }
+
+    #[tokio::test]
+    async fn finish_fails_on_a_closed_session() {
+        for full in [false, true] {
+            let (session, _peer, mut wire) = connect(1 << 20);
+            next_frame(&mut wire).await; // transport parameters
+            let mut send = session.open_uni().await.unwrap();
+            while full && session.outbound.capacity() > 0 {
+                send.write(b"x").await.unwrap();
+            }
+
+            session.close(7, "bye");
+            assert!(matches!(send.finish(), Err(Error::Closed)));
+            while !matches!(next_frame(&mut wire).await, Frame::ConnectionClose(_)) {}
+            assert!(matches!(send.finish(), Err(Error::Closed)));
+            assert!(matches!(send.write(b"x").await, Err(Error::Closed)));
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_fails_when_the_session_is_gone_without_a_close() {
+        let (_peer, inbound) = mpsc::unbounded_channel();
+        let (sent, _wire) = mpsc::unbounded_channel();
+        let config = Config::new(Version::WebTransport, None);
+        let (session, backend) = Session::build(Pipe { inbound, sent }, false, config);
+        let mut send = session.open_uni().await.unwrap();
+        drop(backend); // as at the end of the runtime
+        assert!(matches!(send.finish(), Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn open_fails_on_a_closed_session() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        session.open_uni().await.unwrap(); // the peer's limits are here
+        session.close(7, "bye");
+        assert!(matches!(session.open_uni().await, Err(Error::Closed)));
+        assert!(matches!(session.open_bi().await, Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_after_the_close_takes_no_data_back() {
+        let (session, _peer, mut wire) = connect(1 << 20);
+        next_frame(&mut wire).await; // transport parameters
+        let mut streams = Vec::new();
+        for data in ["reset", "dropped", "not finished"] {
+            let mut send = session.open_uni().await.unwrap();
+            send.write(data.as_bytes()).await.unwrap();
+            streams.push(send);
+        }
+        session.close(7, "bye");
+        streams[0].reset(7);
+        assert!(streams[2].finish().is_err());
+        drop(streams);
+
+        for data in ["reset", "dropped", "not finished"] {
+            assert!(matches!(next_frame(&mut wire).await, Frame::Stream(s) if s.data == data));
+        }
+        // No RESET_STREAM before it: the peer would drop what it has not read.
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::ConnectionClose(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_close_waits_for_what_is_being_queued() {
+        /// Woken when something is queued. Then another thread tries to close the session.
+        struct Closer {
+            session: Session,
+            closed: Mutex<Option<bool>>,
+        }
+        impl std::task::Wake for Closer {
+            fn wake(self: Arc<Self>) {
+                let session = self.session.clone();
+                let close = std::thread::spawn(move || session.close(7, "bye"));
+                std::thread::sleep(Duration::from_millis(50));
+                *self.closed.lock().unwrap() = Some(close.is_finished());
+            }
+        }
+
+        for call in 0..6 {
+            let (_peer, inbound) = mpsc::unbounded_channel();
+            let (sent, _wire) = mpsc::unbounded_channel();
+            let config = Config::new(Version::WebTransport, None); // no credit to wait for
+            let (session, mut backend) = Session::build(Pipe { inbound, sent }, false, config);
+            let mut send = session.open_uni().await.unwrap();
+            backend.register_pending();
+
+            let closer = Arc::new(Closer {
+                session: session.clone(),
+                closed: Mutex::default(),
+            });
+            let waker = closer.clone().into();
+            let mut cx = std::task::Context::from_waker(&waker);
+            match call {
+                0 => {
+                    assert!(backend.create_uni.poll_recv(&mut cx).is_pending());
+                    session.open_uni().await.unwrap();
+                }
+                1 => {
+                    assert!(backend.create_bi.poll_recv(&mut cx).is_pending());
+                    session.open_bi().await.unwrap();
+                }
+                2 => {
+                    assert!(backend.outbound.1.poll_recv(&mut cx).is_pending());
+                    send.write(b"x").await.unwrap();
+                }
+                3 => {
+                    assert!(backend.outbound.1.poll_recv(&mut cx).is_pending());
+                    send.finish().unwrap();
+                }
+                4 => {
+                    while session.outbound.capacity() > 0 {
+                        send.write(b"x").await.unwrap();
+                    }
+                    assert!(backend.outbound_priority.1.poll_recv(&mut cx).is_pending());
+                    send.finish().unwrap();
+                }
+                _ => {
+                    assert!(backend.outbound_priority.1.poll_recv(&mut cx).is_pending());
+                    send.reset(7);
+                }
+            }
+            assert_eq!(*closer.closed.lock().unwrap(), Some(false), "call {call}");
+        }
+    }
+
+    #[test]
+    fn a_buf_may_use_the_session_it_is_written_to() {
+        /// Closes the session when its bytes are taken.
+        struct Closes(Session, &'static [u8]);
+        impl Buf for Closes {
+            fn remaining(&self) -> usize {
+                self.1.len()
+            }
+            fn chunk(&self) -> &[u8] {
+                self.1
+            }
+            fn advance(&mut self, count: usize) {
+                self.0.close(7, "bye");
+                self.1.advance(count);
+            }
+        }
+
+        // On its own thread, so that a deadlock fails the test and does not hang it.
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (session, _peer, mut wire) = connect(1 << 20);
+                next_frame(&mut wire).await; // transport parameters
+                let mut send = session.open_uni().await.unwrap();
+                let written = send.write_buf(&mut Closes(session, b"x")).await;
+                done.send(matches!(written, Err(Error::Closed))).unwrap();
+            });
+        });
+        assert_eq!(result.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2449,6 +2636,29 @@ mod tests {
         let accept = timeout(TEARDOWN_TIMEOUT * 2, session.accept_uni()).await;
         assert!(accept.expect("teardown hung").is_err());
         assert!(wire.recv().await.is_none(), "transport not dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_standstill_of_the_process_does_not_cut_off_the_close() {
+        let (_peer, inbound) = mpsc::unbounded_channel();
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let gated = Gated {
+            pipe: Pipe { inbound, sent },
+            gate: gate.clone(),
+        };
+        let session = Session::connect(gated, Config::new(Version::QMux00, None));
+        session.close(7, "bye");
+        tokio::time::sleep(Duration::from_millis(1)).await; // the first send waits
+
+        tokio::time::advance(TEARDOWN_TIMEOUT * 2).await;
+        tokio::time::sleep(Duration::from_millis(1)).await; // the timers are over, the send is not
+        gate.add_permits(2);
+        next_frame(&mut wire).await; // transport parameters
+        assert!(matches!(
+            next_frame(&mut wire).await,
+            Frame::ConnectionClose(_)
+        ));
     }
 
     /// Each send takes 4 s, which is slow but not stuck.
@@ -2517,13 +2727,90 @@ mod tests {
         }
         session.close(7, "bye");
 
-        let accept = timeout(TEARDOWN_LIMIT + TEARDOWN_TIMEOUT, session.accept_uni()).await;
-        assert!(accept.expect("teardown hung").is_err());
+        let end = timeout(TEARDOWN_LIMIT + TEARDOWN_TIMEOUT, closed.recv()).await;
         // The last send was cut off, so nothing may follow it.
-        assert!(closed.recv().await.is_none());
+        assert!(end.expect("teardown hung").is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_session_ends_the_calls_of_the_app_before_a_slow_peer_has_read_all() {
+        let (session, peer, mut wire, _closed) = slow_session();
+        deliver(&peer, uni(0, "", false));
+        deliver(
+            &peer,
+            Frame::TransportParameters(TransportParams {
+                initial_max_streams_uni: 3,
+                initial_max_stream_data_uni: 1, // but no connection credit
+                ..Default::default()
+            }),
+        );
+        let mut recv = session.accept_uni().await.unwrap();
+        let mut starved = session.open_uni().await.unwrap();
+        let starved = tokio::spawn(async move { starved.write(b"x").await });
+        let mut blocked = session.open_uni().await.unwrap();
+        for limit in 0..7 {
+            let frame = Frame::DataBlocked(limit);
+            session.outbound_priority.send(frame).unwrap();
+        }
+        // Two streams that `run()` has registered, and one that it has not seen.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut idle = session.open_uni().await.unwrap();
+        // As by writes that are never polled again.
+        let _slots = session.outbound.reserve_many(8).await.unwrap();
+
+        let calls = async {
+            tokio::join!(
+                async { assert!(session.accept_uni().await.is_err()) },
+                async { assert!(session.accept_bi().await.is_err()) },
+                async { assert!(session.open_uni().await.is_err()) },
+                async { assert!(session.open_bi().await.is_err()) },
+                async { assert!(recv.read_chunk(1).await.is_err()) },
+                async { assert!(starved.await.unwrap().is_err()) },
+                async { assert!(blocked.write(b"x").await.is_err()) },
+                async { assert!(generic::SendStream::closed(&mut idle).await.is_err()) },
+                async { session.close(7, "bye") },
+            )
+        };
+        // Within one send, not all of them.
+        timeout(TEARDOWN_TIMEOUT * 2, calls)
+            .await
+            .expect("a call waits for the peer");
+
+        // The end of these streams is no news after the close, and must not hold it up.
+        drop((recv, blocked, idle));
+        let mut frames = Vec::new();
+        while let Some(data) = wire.recv().await {
+            frames.push(Frame::decode(data, Version::QMux00).unwrap().unwrap());
+        }
+        assert_eq!(frames.len(), 9); // the transport parameters came first
+        assert!(matches!(frames[8], Frame::ConnectionClose(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_ends_an_open_that_waits_behind_unpolled_ones() {
+        let (session, _peer, _wire, _closed) = slow_session();
+        for limit in 0..7 {
+            let frame = Frame::DataBlocked(limit);
+            session.outbound_priority.send(frame).unwrap();
+        }
+        // As by opens that are never polled again.
+        let _uni = session.create_uni.reserve_many(8).await.unwrap();
+        let _bi = session.create_bi.reserve_many(8).await.unwrap();
+
+        let opens = async {
+            tokio::join!(
+                async { assert!(session.open_uni().await.is_err()) },
+                async { assert!(session.open_bi().await.is_err()) },
+                async { session.close(7, "bye") },
+            )
+        };
+        // Within one send, not all of them.
+        timeout(TEARDOWN_TIMEOUT * 2, opens)
+            .await
+            .expect("an open waits for the peer");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn streams_the_app_does_not_accept_hold_up_nothing_else() {
         // The older wire has no stream limit.
         for (version, count) in [(Version::QMux00, 3000), (Version::WebTransport, 1100)] {
