@@ -193,7 +193,9 @@ mod stream_transport {
             send.write(&[7; MAX_FRAME_PAYLOAD]).await.unwrap();
             session.close(7, "bye");
             // The peer reads nothing until the session has given up.
-            assert!(session.accept_uni().await.is_err());
+            let limit = std::time::Duration::from_secs(10);
+            let accept = tokio::time::timeout(limit, session.accept_uni()).await;
+            assert!(accept.expect("teardown hung").is_err());
 
             let mut wire = Vec::new();
             far.read_to_end(&mut wire).await.unwrap();

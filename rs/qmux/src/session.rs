@@ -2464,7 +2464,10 @@ mod tests {
         session.close(7, "bye");
 
         let mut frames = Vec::new();
-        while let Some(data) = wire.recv().await {
+        while let Some(data) = timeout(TEARDOWN_LIMIT * 2, wire.recv())
+            .await
+            .expect("transport not dropped")
+        {
             frames.push(Frame::decode(data, Version::QMux00).unwrap().unwrap());
         }
         assert_eq!(frames.len(), 10); // the transport parameters came first
@@ -2494,7 +2497,9 @@ mod tests {
             let (peer, inbound) = mpsc::unbounded_channel();
             let (sent, mut wire) = mpsc::unbounded_channel();
             let mut config = Config::new(version, None);
-            config.max_streams_uni = count;
+            if version == Version::QMux00 {
+                config.max_streams_uni = count;
+            }
             let session = Session::connect(Pipe { inbound, sent }, config);
             let deliver = |frame: Frame| peer.send(frame.encode(version).unwrap()).unwrap();
 
