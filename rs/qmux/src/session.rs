@@ -2540,7 +2540,7 @@ mod tests {
             .expect("a call waits for the peer");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn streams_the_app_does_not_accept_hold_up_nothing_else() {
         // The older wire has no stream limit.
         for (version, count) in [(Version::QMux00, 3000), (Version::WebTransport, 1100)] {
