@@ -153,6 +153,26 @@ mod stream_transport {
             drop(far);
             assert!(transport.recv().await.is_err());
         }
+
+        #[tokio::test]
+        async fn unread_data_does_not_turn_a_close_into_a_reset() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            peer.write_all(&[0x10, 7]).await.unwrap(); // MAX_DATA 7
+            socket.readable().await.unwrap();
+
+            // `run()` sees the close first, so it reads nothing.
+            let config = crate::Config::new(crate::Version::QMux00, None);
+            let session = crate::Session::accept(StreamTransport::new(socket), config);
+            web_transport_trait::Session::close(&session, 7, "bye");
+
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.expect("connection reset");
+            assert!(wire.ends_with(b"bye"));
+        }
     }
 }
 
